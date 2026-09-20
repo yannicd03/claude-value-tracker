@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+
+# Test / tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local data store — contains this machine's usage ledger and gauge history.
+# Never commit: it is personal usage data, and it is regenerable by re-scanning.
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Local configuration: plan name, what you pay, currency, path overrides.
+# The template `config.example.toml` IS tracked; the real file never is.
+config.toml
+
+# Credentials must never be read into, or written from, this repo.
+.env
+*.credentials.json
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

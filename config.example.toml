@@ -1,0 +1,39 @@
+# claude-value-tracker — configuration template
+#
+# Copy this file to one of:
+#   ~/.config/claude-value-tracker/config.toml   (recommended)
+#   ./config.toml                                (self-contained checkout)
+# or point $CLTRACK_CONFIG at it.
+#
+# The real config is gitignored. Nothing account-specific belongs in a tracked
+# file: the plan you are on and what you pay for it are yours, not the repo's.
+
+[plan]
+# What the subscription is, and what it costs you. No API exposes either, which
+# is why they live here. Without these, everything still works except the value
+# report, which will say the plan cost is unset rather than invent one.
+name = "<your plan>"        # free-form label, e.g. "Pro", "Max 5x", "Max 20x"
+amount = 20.0                # what you are billed per month
+currency = "USD"             # ISO code; list prices are USD, so see usd_per_unit
+effective_from = "2026-01-01"  # ISO date this price started applying
+
+# List prices are quoted in USD. If you are billed in another currency, pin the
+# exchange rate used, with the date it was taken. A dated rate keeps historical
+# value multiples stable; applying today's rate retroactively would make last
+# month's numbers drift with the exchange rate instead of with your usage.
+# usd_per_unit = 1.10        # USD per 1 unit of `currency`
+# fx_as_of = "2026-09-21"
+
+[sampling]
+# How often the hook may call the usage endpoint, in seconds.
+#
+# The endpoint rate-limits its own callers, and a status-line monitor on the
+# same account may already poll it roughly every 60 s. The windows being
+# measured are 5 hours and 7 days, so 5-minute resolution is far more than
+# enough, and a longer interval avoids competing with that other poller.
+min_interval_seconds = 300
+
+[paths]
+# Both optional; sensible XDG defaults apply when unset.
+# db = "~/.local/share/claude-value-tracker/db.sqlite"
+# projects_dir = "~/.claude/projects"
