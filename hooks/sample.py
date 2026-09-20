@@ -20,11 +20,6 @@ def _lock_path(db_path: Path) -> Path:
     return Path(f"{db_path}.lock")
 
 
-def _warn_unknown(prefix: str, unknown_keys: list[str]) -> None:
-    if unknown_keys:
-        print(f"cltrack: unknown {prefix} key(s): {', '.join(unknown_keys)}", file=sys.stderr)
-
-
 def main() -> int:
     """Run the hook and turn every failure into a successful hook exit."""
 
@@ -71,11 +66,14 @@ def main() -> int:
                         ts=now,
                         source="statusline",
                     )
-                    _warn_unknown("statusline", parsed_statusline.unknown_keys)
+                    gauge.record_parse_health(
+                        conn,
+                        parsed_statusline,
+                        ts=now,
+                        source="statusline",
+                    )
 
-                oauth_result = gauge.sample(conn, now=now)
-                if oauth_result is not None:
-                    _warn_unknown("usage", oauth_result.unknown_keys)
+                gauge.sample(conn, now=now)
             finally:
                 if conn is not None:
                     conn.close()

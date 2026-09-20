@@ -23,7 +23,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
@@ -68,6 +68,19 @@ CREATE TABLE IF NOT EXISTS gauge_samples (
     raw_json    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_gauge_ts ON gauge_samples (kind, scope_model, ts);
+
+-- Per-surface attribution of the seven-day shared pool.
+CREATE TABLE IF NOT EXISTS usage_breakdown (
+    sample_ts        REAL NOT NULL,
+    surface_key      TEXT NOT NULL,
+    display_name     TEXT NOT NULL,
+    percent          REAL NOT NULL,
+    as_of            REAL,
+    window_started_at REAL,
+    UNIQUE (sample_ts, surface_key)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_breakdown_ts
+    ON usage_breakdown (sample_ts, surface_key);
 
 -- Hard 100%-utilization events recovered from transcripts. (SPEC.md 2.4)
 CREATE TABLE IF NOT EXISTS rejections (
@@ -194,6 +207,38 @@ def migrate(conn: sqlite3.Connection) -> None:
     row = conn.execute("SELECT version FROM schema_version").fetchone()
     if row is None:
         conn.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
+    else:
+        version = int(row[0])
+        if version < SCHEMA_VERSION:
+            conn.execute(
+                "UPDATE schema_version SET version = ?",
+                (SCHEMA_VERSION,),
+            )
+
+    # Version 1 did not protect gauge_samples from duplicate pool-wide
+    # readings.  Remove only later copies before adding the unique expression
+    # index; the lowest id is the original observation.  Run this defensively
+    # even when the version marker is already current, so a partially applied
+    # upgrade cannot make index creation fail.
+    conn.execute(
+        """
+        DELETE FROM gauge_samples
+        WHERE id NOT IN (
+            SELECT MIN(id)
+            FROM gauge_samples
+            GROUP BY ts, kind, COALESCE(scope_model, '')
+        )
+        """
+    )
+
+    # SQLite considers NULL values distinct in a UNIQUE constraint.  The
+    # coalesced expression makes the pool-wide NULL scope part of the key.
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_gauge_samples_observation
+        ON gauge_samples (ts, kind, COALESCE(scope_model, ''))
+        """
+    )
     conn.commit()
 
 

@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -108,12 +108,34 @@ class GaugeReading:
 Reading = GaugeReading
 
 
+@dataclass(frozen=True)
+class BreakdownReading:
+    """One per-surface attribution for a seven-day usage window."""
+
+    surface_key: str
+    display_name: str
+    percent: float
+    as_of: float | None
+    window_started_at: float | None
+
+
+UsageBreakdown = BreakdownReading
+
+
 @dataclass
 class ParseResult:
     """Readings parsed from one payload plus schema-drift warnings."""
 
     readings: list[GaugeReading]
     unknown_keys: list[str]
+    health_details: list[str] = field(default_factory=list)
+    breakdown: list[BreakdownReading] = field(default_factory=list)
+
+    @property
+    def details(self) -> list[str]:
+        """Compatibility alias for callers that use a shorter name."""
+
+        return self.health_details
 
 
 @dataclass
@@ -135,6 +157,14 @@ class SampleResult:
     @property
     def unknown_keys(self) -> list[str]:
         return self.parse_result.unknown_keys
+
+    @property
+    def health_details(self) -> list[str]:
+        return self.parse_result.health_details
+
+    @property
+    def breakdown(self) -> list[BreakdownReading]:
+        return self.parse_result.breakdown
 
     @property
     def parse(self) -> ParseResult:
@@ -493,12 +523,12 @@ def _shape_a_bucket(key: Any) -> tuple[str, str | None] | None:
 
 def _parse_limits(
     limits: Any,
-    readings: list[GaugeReading],
     unknown_keys: list[str],
     seen_unknown: set[str],
-) -> None:
+) -> list[GaugeReading]:
+    readings: list[GaugeReading] = []
     if not isinstance(limits, list):
-        return
+        return readings
     for item in limits:
         if not isinstance(item, Mapping):
             continue
@@ -527,6 +557,109 @@ def _parse_limits(
         )
         if reading is not None:
             readings.append(reading)
+    return readings
+
+
+def _parse_breakdown(value: Any) -> list[BreakdownReading]:
+    if not isinstance(value, Mapping):
+        return []
+
+    rows = value.get("rows")
+    if not isinstance(rows, list):
+        return []
+
+    as_of = _safe_parse_ts(value.get("as_of"))
+    window_started_at = _safe_parse_ts(value.get("window_started_at"))
+    breakdown: list[BreakdownReading] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        surface_key = row.get("key")
+        display_name = row.get("display_name")
+        percent = _numeric_percent(row.get("percent"))
+        if (
+            not isinstance(surface_key, str)
+            or not surface_key
+            or not isinstance(display_name, str)
+            or not display_name
+            or percent is None
+        ):
+            continue
+        breakdown.append(
+            BreakdownReading(
+                surface_key=surface_key,
+                display_name=display_name,
+                percent=percent,
+                as_of=as_of,
+                window_started_at=window_started_at,
+            )
+        )
+    return breakdown
+
+
+def _reading_key(reading: GaugeReading) -> tuple[str, str | None]:
+    return reading.kind, reading.scope_model
+
+
+def _bucket_label(key: tuple[str, str | None]) -> str:
+    kind, scope_model = key
+    return f"{kind}/{scope_model or '*'}"
+
+
+def _reconcile_readings(
+    shape_a: list[GaugeReading],
+    shape_b: list[GaugeReading],
+) -> tuple[list[GaugeReading], list[str]]:
+    """Choose one canonical reading per bucket, preferring the limits shape."""
+
+    a_by_key: dict[tuple[str, str | None], GaugeReading] = {}
+    for reading in shape_a:
+        a_by_key.setdefault(_reading_key(reading), reading)
+
+    b_by_key: dict[tuple[str, str | None], GaugeReading] = {}
+    for reading in shape_b:
+        b_by_key.setdefault(_reading_key(reading), reading)
+
+    readings: list[GaugeReading] = []
+    health_details: list[str] = []
+    seen: set[tuple[str, str | None]] = set()
+
+    for reading_a in shape_a:
+        key = _reading_key(reading_a)
+        if key in seen:
+            continue
+        reading_b = b_by_key.get(key)
+        if reading_b is None:
+            readings.append(reading_a)
+        else:
+            differences: list[str] = []
+            if reading_a.percent != reading_b.percent:
+                differences.append(
+                    f"percent shape_a={reading_a.percent!r}"
+                    f" shape_b={reading_b.percent!r}"
+                )
+            if reading_a.resets_at != reading_b.resets_at:
+                differences.append(
+                    f"resets_at shape_a={reading_a.resets_at!r}"
+                    f" shape_b={reading_b.resets_at!r}"
+                )
+            if differences:
+                health_details.append(
+                    f"schema_drift {_bucket_label(key)}: "
+                    + ", ".join(differences)
+                )
+            readings.append(reading_b)
+        seen.add(key)
+
+    # Preserve Shape B-only buckets, including weekly_scoped buckets that do
+    # not have a flat counterpart.
+    for reading_b in shape_b:
+        key = _reading_key(reading_b)
+        if key not in seen:
+            readings.append(reading_b)
+            seen.add(key)
+
+    return readings, health_details
 
 
 def parse_usage(payload: Any) -> ParseResult:
@@ -535,21 +668,33 @@ def parse_usage(payload: Any) -> ParseResult:
     if not isinstance(payload, Mapping):
         return ParseResult(readings=[], unknown_keys=[])
 
-    readings: list[GaugeReading] = []
+    shape_a: list[GaugeReading] = []
     unknown_keys: list[str] = []
     seen_unknown: set[str] = set()
+    shape_b: list[GaugeReading] = []
+    breakdown: list[BreakdownReading] = []
 
     for key, value in payload.items():
         if key == "limits":
-            _parse_limits(value, readings, unknown_keys, seen_unknown)
+            shape_b = _parse_limits(value, unknown_keys, seen_unknown)
             continue
-        if key == "extra_usage":
+        if key == "seven_day_breakdown":
+            breakdown = _parse_breakdown(value)
+            continue
+        if key in {
+            "extra_usage",
+            "spend",
+            "member_dashboard_available",
+        }:
             # Known metadata; it intentionally produces no gauge rows.
             continue
 
         bucket = _shape_a_bucket(key)
         if bucket is None:
-            _add_unknown(unknown_keys, seen_unknown, key)
+            # Null codename buckets are unreleased feature flags, not schema
+            # drift.  A mapping with utilization=0.0 remains a real signal.
+            if value is not None:
+                _add_unknown(unknown_keys, seen_unknown, key)
             continue
         kind, scope_model = bucket
         reading = _bucket_reading(
@@ -559,9 +704,15 @@ def parse_usage(payload: Any) -> ParseResult:
             percent_key="utilization",
         )
         if reading is not None:
-            readings.append(reading)
+            shape_a.append(reading)
 
-    return ParseResult(readings=readings, unknown_keys=unknown_keys)
+    readings, health_details = _reconcile_readings(shape_a, shape_b)
+    return ParseResult(
+        readings=readings,
+        unknown_keys=unknown_keys,
+        health_details=health_details,
+        breakdown=breakdown,
+    )
 
 
 def parse_statusline_stdin(payload: Any) -> ParseResult:
@@ -604,9 +755,47 @@ def record(
     if rows:
         conn.executemany(
             """
-            INSERT INTO gauge_samples
+            INSERT OR IGNORE INTO gauge_samples
                 (ts, kind, scope_model, percent, resets_at, source, raw_json)
             VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+    conn.commit()
+
+
+def _breakdown_value(breakdown: Any, name: str) -> Any:
+    if isinstance(breakdown, Mapping):
+        return breakdown.get(name)
+    return getattr(breakdown, name)
+
+
+def record_breakdown(
+    conn: Any,
+    breakdown: Iterable[BreakdownReading],
+    *,
+    sample_ts: float,
+) -> None:
+    """Persist per-surface seven-day attribution for one sample."""
+
+    rows = [
+        (
+            float(sample_ts),
+            _breakdown_value(item, "surface_key"),
+            _breakdown_value(item, "display_name"),
+            float(_breakdown_value(item, "percent")),
+            _breakdown_value(item, "as_of"),
+            _breakdown_value(item, "window_started_at"),
+        )
+        for item in breakdown
+    ]
+    if rows:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO usage_breakdown
+                (sample_ts, surface_key, display_name, percent,
+                 as_of, window_started_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             rows,
         )
@@ -715,6 +904,16 @@ def _last_oauth_sample_ts(conn: Any) -> float | None:
     return float(row[0])
 
 
+def _parse_result_detail(parse_result: ParseResult) -> str | None:
+    details: list[str] = []
+    if parse_result.unknown_keys:
+        details.append("unknown_keys=" + ",".join(parse_result.unknown_keys))
+    details.extend(parse_result.health_details)
+    if not details:
+        return None
+    return _short_text("; ".join(details))
+
+
 def _record_health(
     conn: Any,
     *,
@@ -723,9 +922,12 @@ def _record_health(
     source: str,
     error: BaseException | None = None,
     token: str | None = None,
+    error_kind: str | None = None,
+    detail: str | None = None,
 ) -> None:
-    error_kind = None if error is None else type(error).__name__
-    detail = None if error is None else _safe_exception_detail(error, token=token)
+    if error is not None:
+        error_kind = type(error).__name__
+        detail = _safe_exception_detail(error, token=token)
     conn.execute(
         """
         INSERT INTO sampler_health (ts, ok, error_kind, detail, source)
@@ -734,6 +936,28 @@ def _record_health(
         (float(ts), int(ok), error_kind, detail, source),
     )
     conn.commit()
+
+
+def record_parse_health(
+    conn: Any,
+    parse_result: ParseResult,
+    *,
+    ts: float,
+    source: str,
+) -> None:
+    """Persist parser warnings without producing hook stderr noise."""
+
+    detail = _parse_result_detail(parse_result)
+    if detail is None:
+        return
+    _record_health(
+        conn,
+        ts=ts,
+        ok=True,
+        source=source,
+        error_kind="SchemaDrift",
+        detail=detail,
+    )
 
 
 def sample(
@@ -776,6 +1000,11 @@ def sample(
             ts=sample_ts,
             source=_SAMPLE_SOURCE,
         )
+        record_breakdown(
+            conn,
+            parse_result.breakdown,
+            sample_ts=sample_ts,
+        )
         _reset_backoff(conn)
         result = SampleResult(
             ts=sample_ts,
@@ -787,6 +1016,12 @@ def sample(
             ts=sample_ts,
             ok=True,
             source=_SAMPLE_SOURCE,
+            error_kind=(
+                "SchemaDrift"
+                if _parse_result_detail(parse_result) is not None
+                else None
+            ),
+            detail=_parse_result_detail(parse_result),
         )
         return result
     except UsageRateLimited as exc:
@@ -833,6 +1068,7 @@ def diagnose() -> str:
 
     last_success = "never"
     last_error = "none"
+    latest_detail: str | None = None
     connection = None
     try:
         connection = store.connect()
@@ -848,6 +1084,18 @@ def diagnose() -> str:
         ).fetchone()
         if success is not None:
             last_success = store.iso(float(success[0]))
+
+        detail_row = connection.execute(
+            """
+            SELECT detail
+            FROM sampler_health
+            WHERE ok = 1 AND detail IS NOT NULL
+            ORDER BY ts DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        if detail_row is not None:
+            latest_detail = _short_text(detail_row[0], token=token)
 
         failure = connection.execute(
             """
@@ -874,7 +1122,13 @@ def diagnose() -> str:
         if connection is not None:
             connection.close()
 
+    detail_suffix = (
+        f"; latest sampler detail: {latest_detail}"
+        if latest_detail is not None
+        else ""
+    )
     return (
         f"credentials: {credential_status}; plan: {plan}; "
         f"last successful sample: {last_success}; last error: {last_error}"
+        f"{detail_suffix}"
     )

@@ -6,7 +6,7 @@ import sqlite3
 
 import pytest
 
-from cltrack import store
+from cltrack import gauge, store
 
 REQUEST_COLUMNS = (
     "request_id, message_id, ts, model, session_id, project, is_sidechain, "
@@ -47,7 +47,7 @@ def test_expected_tables_exist(conn):
     assert {
         "requests", "gauge_samples", "rejections", "windows",
         "capacity_estimates", "change_points", "ingest_state", "plan_cost",
-        "sampler_health", "sampler_state",
+        "sampler_health", "sampler_state", "usage_breakdown",
     } <= names
 
 
@@ -104,6 +104,75 @@ def test_duplicate_request_without_message_id_is_ignored(conn):
             _request_row(message_id=None),
         )
     assert conn.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+
+def test_gauge_record_dedupes_null_scope_model(conn):
+    reading = gauge.GaugeReading(
+        kind="seven_day",
+        scope_model=None,
+        percent=19.0,
+        resets_at=1_789_918_800.0,
+    )
+
+    gauge.record(conn, [reading], raw_payload={}, ts=123.0, source="oauth_usage")
+    gauge.record(conn, [reading], raw_payload={}, ts=123.0, source="oauth_usage")
+
+    rows = conn.execute(
+        "SELECT id, scope_model, percent FROM gauge_samples"
+    ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["scope_model"] is None
+    assert rows[0]["percent"] == 19.0
+
+
+def test_migrate_v1_dedupes_live_shaped_gauge_rows_and_keeps_lowest_ids():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE schema_version (version INTEGER NOT NULL);
+        INSERT INTO schema_version (version) VALUES (1);
+        CREATE TABLE gauge_samples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            kind TEXT NOT NULL,
+            scope_model TEXT,
+            percent REAL NOT NULL,
+            resets_at REAL,
+            source TEXT NOT NULL,
+            raw_json TEXT
+        );
+        """
+    )
+    conn.executemany(
+        """
+        INSERT INTO gauge_samples
+            (id, ts, kind, scope_model, percent, resets_at, source, raw_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (1, 1_789_918_800.0, "five_hour", None, 16.0, 1_789_936_800.0, "oauth_usage", "{}"),
+            (2, 1_789_918_800.0, "seven_day", None, 19.0, 1_790_467_200.0, "oauth_usage", "{}"),
+            (3, 1_789_918_800.0, "five_hour", None, 16.0, 1_789_936_800.0, "oauth_usage", "{}"),
+            (4, 1_789_918_800.0, "seven_day", None, 19.0, 1_790_467_200.0, "oauth_usage", "{}"),
+            (5, 1_789_918_800.0, "seven_day", "fable", 14.0, 1_790_467_200.0, "oauth_usage", "{}"),
+        ],
+    )
+    conn.commit()
+
+    store.migrate(conn)
+
+    rows = conn.execute(
+        "SELECT id, kind, scope_model, percent FROM gauge_samples ORDER BY id"
+    ).fetchall()
+    assert [row["id"] for row in rows] == [1, 2, 5]
+    assert [(row["kind"], row["scope_model"], row["percent"]) for row in rows] == [
+        ("five_hour", None, 16.0),
+        ("seven_day", None, 19.0),
+        ("seven_day", "fable", 14.0),
+    ]
+    assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 2
+    conn.close()
 
 
 def test_same_request_id_different_message_id_are_distinct(conn):

@@ -70,6 +70,57 @@ def test_hook_exits_zero_when_fetch_raises(monkeypatch, hook_module, tmp_path):
     assert run_hook(monkeypatch, hook_module, {}) == 0
 
 
+def test_hook_normal_path_is_silent_and_persists_unknown_keys(
+    monkeypatch, hook_module, tmp_path, capsys
+):
+    db_path = tmp_path / "tracker.sqlite"
+    monkeypatch.setenv("CLTRACK_DB", str(db_path))
+    monkeypatch.setenv("CLTRACK_OAUTH_TOKEN", "hook-unknown-token")
+    monkeypatch.setattr(sys, "argv", ["sample.py"])
+    oauth_payload = {
+        "five_hour": {"utilization": 0.0, "resets_at": 1789918800},
+        "tangelo": None,
+        "nimbus_quill": {"utilization": 0.0, "resets_at": 1789918800},
+    }
+    monkeypatch.setattr(gauge, "fetch_usage", lambda token: oauth_payload)
+
+    payload = {
+        "rate_limits": {
+            "new_statusline_bucket": {"utilization": 0.0},
+        }
+    }
+
+    assert run_hook(monkeypatch, hook_module, payload) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    conn = store.connect(db_path)
+    rows = conn.execute(
+        "SELECT source, error_kind, detail FROM sampler_health ORDER BY rowid"
+    ).fetchall()
+    conn.close()
+    assert [(row["source"], row["error_kind"]) for row in rows] == [
+        ("statusline", "SchemaDrift"),
+        ("oauth_usage", "SchemaDrift"),
+    ]
+    assert "unknown_keys=new_statusline_bucket" in rows[0]["detail"]
+    assert "unknown_keys=nimbus_quill" in rows[1]["detail"]
+    assert "tangelo" not in rows[1]["detail"]
+
+
+def test_hook_returns_zero_for_baseexception(monkeypatch, hook_module, tmp_path):
+    monkeypatch.setenv("CLTRACK_DB", str(tmp_path / "tracker.sqlite"))
+    monkeypatch.setenv("CLTRACK_OAUTH_TOKEN", "baseexception-token")
+    monkeypatch.setattr(sys, "argv", ["sample.py"])
+
+    def explode(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(gauge, "fetch_usage", explode)
+
+    assert run_hook(monkeypatch, hook_module, {}) == 0
+
+
 def test_hook_exits_immediately_when_lock_is_held(monkeypatch, hook_module, tmp_path):
     db_path = tmp_path / "tracker.sqlite"
     lock_path = Path(f"{db_path}.lock")

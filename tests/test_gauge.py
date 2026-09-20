@@ -17,6 +17,95 @@ def db(tmp_path, monkeypatch):
     connection.close()
 
 
+def _live_payload():
+    reset = "2026-09-21T18:00:00+00:00"
+    weekly_reset = "2026-09-27T00:00:00+00:00"
+    null_bucket_keys = [
+        "tangelo",
+        "iguana_necktie",
+        "omelette_promotional",
+        "cinder_cove",
+        "copper_kite",
+        "harbor_lantern",
+        "wattle_ember",
+        "amber_ladder",
+        "juniper_tide",
+        "cedar_ember",
+        "amber_gauge",
+    ]
+    payload = {
+        "five_hour": {
+            "utilization": 16.0,
+            "resets_at": reset,
+            "limit_dollars": None,
+            "used_dollars": None,
+            "remaining_dollars": None,
+            "locked_reason": None,
+        },
+        "seven_day": {
+            "utilization": 19.0,
+            "resets_at": weekly_reset,
+            "limit_dollars": None,
+            "used_dollars": None,
+            "remaining_dollars": None,
+            "locked_reason": None,
+        },
+        "seven_day_oauth_apps": None,
+        "seven_day_opus": None,
+        "seven_day_sonnet": None,
+        "seven_day_cowork": None,
+        "seven_day_omelette": None,
+        "nimbus_quill": {"utilization": 0.0, "resets_at": weekly_reset},
+        "extra_usage": {"is_enabled": False, "monthly_limit": None},
+        "spend": {},
+        "member_dashboard_available": False,
+        "limits": [
+            {
+                "kind": "session",
+                "group": "session",
+                "percent": 16,
+                "severity": "normal",
+                "resets_at": reset,
+                "scope": None,
+                "is_active": False,
+            },
+            {
+                "kind": "weekly_all",
+                "group": "weekly",
+                "percent": 19,
+                "severity": "normal",
+                "resets_at": weekly_reset,
+                "scope": None,
+                "is_active": False,
+            },
+            {
+                "kind": "weekly_scoped",
+                "group": "weekly",
+                "percent": 14,
+                "severity": "normal",
+                "resets_at": weekly_reset,
+                "scope": {
+                    "model": {"id": None, "display_name": "Fable"},
+                    "surface": None,
+                },
+                "is_active": False,
+            },
+        ],
+        "seven_day_breakdown": {
+            "as_of": "2026-09-21T12:00:00+00:00",
+            "window_started_at": "2026-09-14T12:00:00+00:00",
+            "rows": [
+                {"key": "claude_code", "display_name": "Claude Code", "percent": 95},
+                {"key": "chat", "display_name": "Chats", "percent": 3},
+                {"key": "cowork", "display_name": "Cowork", "percent": 2},
+                {"key": "other", "display_name": "Other", "percent": 0},
+            ],
+        },
+    }
+    payload.update({key: None for key in null_bucket_keys})
+    return payload
+
+
 def test_parse_shape_a_including_null_buckets_and_timestamps():
     payload = {
         "five_hour": {
@@ -42,6 +131,69 @@ def test_parse_shape_a_including_null_buckets_and_timestamps():
     ]
     assert result.readings[0].resets_at == store.parse_ts(payload["five_hour"]["resets_at"])
     assert result.readings[1].resets_at == 1789918800.0
+
+
+def test_parse_live_payload_reconciles_both_shapes_and_suppresses_null_unknowns():
+    result = gauge.parse_usage(_live_payload())
+
+    assert [(r.kind, r.scope_model, r.percent) for r in result.readings] == [
+        ("five_hour", None, 16.0),
+        ("seven_day", None, 19.0),
+        ("seven_day", "fable", 14.0),
+    ]
+    assert result.unknown_keys == ["nimbus_quill"]
+    assert [row.percent for row in result.breakdown] == [95.0, 3.0, 2.0, 0.0]
+    assert result.breakdown[0].as_of == store.parse_ts(
+        "2026-09-21T12:00:00+00:00"
+    )
+
+
+def test_parse_shape_a_only_falls_back_without_limits():
+    payload = {
+        "five_hour": {"utilization": 16.0, "resets_at": "2026-09-21T18:00:00Z"},
+        "seven_day": {"utilization": 19.0, "resets_at": "2026-09-27T00:00:00Z"},
+        "seven_day_fable": {"utilization": 14.0, "resets_at": 1790467200},
+    }
+
+    result = gauge.parse_usage(payload)
+
+    assert [(r.kind, r.scope_model, r.percent) for r in result.readings] == [
+        ("five_hour", None, 16.0),
+        ("seven_day", None, 19.0),
+        ("seven_day", "fable", 14.0),
+    ]
+
+
+def test_reconciliation_prefers_shape_b_and_records_numeric_divergence():
+    payload = {
+        "five_hour": {
+            "utilization": 16.0,
+            "resets_at": "2026-09-21T18:00:00Z",
+        },
+        "limits": [
+            {
+                "kind": "session",
+                "percent": 17,
+                "resets_at": "2026-09-21T19:00:00Z",
+                "scope": None,
+            }
+        ],
+    }
+
+    result = gauge.parse_usage(payload)
+
+    assert result.readings == [
+        gauge.GaugeReading(
+            kind="five_hour",
+            scope_model=None,
+            percent=17.0,
+            resets_at=store.parse_ts("2026-09-21T19:00:00Z"),
+        )
+    ]
+    assert len(result.health_details) == 1
+    assert "schema_drift five_hour/*" in result.health_details[0]
+    assert "percent" in result.health_details[0]
+    assert "resets_at" in result.health_details[0]
 
 
 def test_parse_shape_b_uses_display_name_when_model_id_is_null():
@@ -118,6 +270,53 @@ def test_record_archives_the_same_raw_json_on_every_row(db):
     assert [row["percent"] for row in rows] == [48.0, 15.0]
     assert {row["source"] for row in rows} == {"oauth_usage"}
     assert {row["raw_json"] for row in rows} == {json.dumps(payload)}
+
+
+def test_record_dedupes_pool_wide_readings_with_null_scope(db):
+    reading = gauge.GaugeReading(
+        kind="five_hour",
+        scope_model=None,
+        percent=16.0,
+        resets_at=1789918800.0,
+    )
+
+    gauge.record(db, [reading], raw_payload={}, ts=123.0, source="oauth_usage")
+    gauge.record(db, [reading], raw_payload={}, ts=123.0, source="oauth_usage")
+
+    assert db.execute("SELECT COUNT(*) FROM gauge_samples").fetchone()[0] == 1
+
+
+def test_sample_persists_usage_breakdown_with_zero_percent(db, monkeypatch):
+    monkeypatch.setenv("CLTRACK_OAUTH_TOKEN", "breakdown-token")
+    payload = _live_payload()
+
+    result = gauge.sample(
+        db,
+        min_interval=0,
+        now=1000.0,
+        fetcher=lambda token: payload,
+    )
+
+    assert result is not None
+    rows = db.execute(
+        """
+        SELECT sample_ts, surface_key, display_name, percent, as_of,
+               window_started_at
+        FROM usage_breakdown
+        ORDER BY surface_key
+        """
+    ).fetchall()
+    assert [(row["surface_key"], row["percent"]) for row in rows] == [
+        ("chat", 3.0),
+        ("claude_code", 95.0),
+        ("cowork", 2.0),
+        ("other", 0.0),
+    ]
+    assert {row["sample_ts"] for row in rows} == {1000.0}
+    assert rows[0]["as_of"] == store.parse_ts("2026-09-21T12:00:00+00:00")
+    assert rows[0]["window_started_at"] == store.parse_ts(
+        "2026-09-14T12:00:00+00:00"
+    )
 
 
 def test_sample_min_interval_uses_the_database_and_does_not_refetch(db, monkeypatch, tmp_path):

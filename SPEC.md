@@ -62,18 +62,59 @@ A `type: "cost-state"` line at session end carries `totalCostUSD`,
 
 `GET https://api.anthropic.com/api/oauth/usage`
 Headers: `Authorization: Bearer <oauth access token>`, `anthropic-beta: oauth-2025-04-20`.
-Undocumented; reverse-engineered. Observed response shape:
+Undocumented; reverse-engineered. **The response carries two schema shapes
+simultaneously, not as alternatives** — this is the single most important fact
+about this endpoint and the cause of a real duplicate-row defect (§6).
 
 ```json
-{ "five_hour":  { "utilization": <float %>, "resets_at": "<ISO8601>" },
-  "seven_day":  { "utilization": <float %>, "resets_at": "<ISO8601>" },
+{ "five_hour": { "utilization": 16.0, "resets_at": "<ISO8601>",
+                 "limit_dollars": null, "used_dollars": null,
+                 "remaining_dollars": null, "locked_reason": null },
+  "seven_day": { "utilization": 19.0, "resets_at": "<ISO8601>", ... },
   "seven_day_opus": null, "seven_day_sonnet": null,
-  "seven_day_fable": { "utilization": <float %>, "resets_at": "<ISO8601>" },
-  "extra_usage": { "is_enabled": false, "monthly_limit": null, ... },
-  "limits": [ { "kind": "weekly_scoped" | "session" | "weekly_all",
-                "group": ..., "percent": 22, "resets_at": ...,
-                "scope": { "model": { "id": null, "display_name": "Fable" } } } ] }
+  "seven_day_cowork": null, "seven_day_omelette": null,
+  "tangelo": null, "nimbus_quill": { "utilization": 0.0, ... }, ...,
+  "extra_usage": { "is_enabled": false, ... },
+  "limits": [
+    { "kind": "session",       "group": "session", "percent": 16,
+      "severity": "normal", "resets_at": "<ISO8601>", "scope": null,
+      "is_active": false },
+    { "kind": "weekly_all",    "group": "weekly",  "percent": 19, ... },
+    { "kind": "weekly_scoped", "group": "weekly",  "percent": 14,
+      "scope": { "model": { "id": null, "display_name": "Fable" },
+                 "surface": null } } ],
+  "spend": { ... }, "member_dashboard_available": false,
+  "seven_day_breakdown": {
+    "as_of": "<ISO8601>", "window_started_at": "<ISO8601>",
+    "rows": [ { "key": "claude_code", "display_name": "Claude Code", "percent": 95 },
+              { "key": "chat",        "display_name": "Chats",       "percent": 3 },
+              { "key": "cowork",      "display_name": "Cowork",      "percent": 2 },
+              { "key": "other",       "display_name": "Other",       "percent": 0 } ] } }
 ```
+
+Consequences a parser must respect:
+
+- **Shape A (flat)** `five_hour` / `seven_day` / `seven_day_<model>` and
+  **Shape B (array)** `limits[]` describe *the same buckets*: flat `five_hour`
+  is `limits[kind=session]`, flat `seven_day` is `limits[kind=weekly_all]`.
+  Walking both without reconciling double-counts every pool-wide bucket.
+- Shape B is a **superset in the observed payload but not by contract**: the
+  Fable bucket appears only as `kind=weekly_scoped`, with no flat
+  `seven_day_fable` key (an earlier draft of this spec asserted one; it does
+  not exist). Prefer B where both carry a bucket, fall back to A otherwise.
+- `percent` is an **int** in shape B and a **float** in shape A for the same
+  bucket. Compare numerically.
+- Every `*_dollars` field is **null** on this plan. Nothing may depend on them
+  being populated; the absolute size of a limit is still unpublished (§2.6),
+  which is the entire reason capacity must be estimated.
+- ~14 **null codename buckets** (`tangelo`, `cinder_cove`, `copper_kite`,
+  `harbor_lantern`, `juniper_tide`, …) are unreleased features. They must not
+  be reported as schema drift. But `nimbus_quill` carries `utilization: 0.0`,
+  not null — so the suppression test is *"value is null"*, never *"value is
+  falsy"*, or a live bucket reading zero gets silently discarded.
+- `seven_day_breakdown` gives **per-surface attribution** of the 7-day window.
+  See §3.2: it converts shared-pool contamination from an unmeasurable bias
+  into a measured quantity.
 
 The plan tier is resolvable from the credential store (`rateLimitTier`, of the
 form `default_claude_<tier>`).
@@ -165,23 +206,81 @@ the deliverable** (§3.3).
 ### 3.2 Capacity estimation
 
 For each completed window `i` (5-hour or 7-day), let `W_i` be the ledger sum
-over that window and `p_i` the final observed utilization percent:
+over that window and `p_i` the final observed utilization percent. The naive
+estimator is:
 
 ```
 Ĉ_i = W_i / (p_i / 100)
 ```
 
-Two systematic distortions, both **one-sided**:
+Two systematic distortions:
 
 - **Shared pool.** Claude Code, claude.ai chat and Cowork draw on one quota.
-  Usage outside Claude Code raises `p_i` without raising `W_i`, so `Ĉ_i` is
-  biased **low** — never high.
-- **Quantization.** `percent` is reported at ~1% resolution (±0.5% absolute).
+  Usage outside Claude Code raises `p_i` without raising `W_i`, biasing `Ĉ_i`
+  **low** — one-sided, never high.
+- **Quantization.** `percent` is reported at ~1% resolution (±0.5% absolute),
+  which is symmetric but dominates at small `p_i`.
 
-Therefore the point estimator is **not the mean**. Use the *upper envelope*:
+**Anchor estimator (rejection-anchored) — highest quality, use first.**
+A rate-limit rejection (§2.4) is an observation that `p = 100` *exactly*. It
+needs no gauge sample, and quantization error vanishes because the value is not
+rounded — it is the boundary. For a window that ended in a rejection:
+
+```
+Ĉ = W(window_start .. first_rejection) / s
+```
+
+where `window_start = resets_at - 5h` for the 5-hour window and `s` is the
+Claude Code share. These are the only capacity observations available *before*
+a gauge series accumulates, and they are recoverable retroactively from
+transcripts already on disk — unlike the gauge, which is perishable (§5.2).
+
+Measured on the reference install at the time of writing: 11 rejections falling
+in 2 distinct 5-hour windows, giving Ĉ ≈ $101 and ≈ $115 of list-price value
+(`s = 0.95`). Two points agreeing within 14% is encouraging for the
+price-weighted unit hypothesis (§3.3) but is **not** a reportable estimate —
+`n = 2` is far below any sane minimum, and both windows must still be checked
+for a `cc_version` change between them (§3.4).
+
+A caution specific to this estimator: it is selection-biased by construction.
+It only ever sees windows the user actually exhausted, which are systematically
+the heaviest ones. That does not bias `Ĉ` itself — `p = 100` is `p = 100`
+regardless of how the window got there — but it does mean these windows are not
+a random sample of windows, so they must not be pooled with gauge-derived
+windows to compute a variance.
+
+**Primary estimator (breakdown-adjusted, unbiased).** When
+`seven_day_breakdown` is present (§2.2), the Claude Code share `s_i` of window
+`i` is *measured*, not assumed. Then:
+
+```
+Ĉ_i = W_i / ((p_i / 100) × s_i)
+```
+
+This removes the shared-pool bias at its source rather than working around it,
+so the mean over windows becomes admissible and a bootstrap CI over `{Ĉ_i}` is
+honest. Observed on the live install: Claude Code 95%, Chats 3%, Cowork 2%,
+Other 0% — small, but *known* small, and the correction matters far more for
+users who mix surfaces heavily.
+
+Two cautions. `s_i` is itself quantized at 1%, so it must be floored away from
+zero before dividing; a window with `s_i` near 0 is a window this tool cannot
+speak about. And the breakdown is only published for the **7-day** window — the
+5-hour window has no attribution and must fall back.
+
+**Fallback estimator (no breakdown).** Where `seven_day_breakdown` is absent —
+the 5-hour window, or an install whose API omits it — the bias is one-sided and
+unmeasured, so the point estimator is **not the mean**. Use the upper envelope:
 `Ĉ = quantile_q({W_i / p_i})` with `q ≈ 0.85-0.9`, over windows with `p_i ≥ 20`
-(below that, quantization dominates). Report a bootstrap CI and the sample count
-alongside every estimate; refuse to report a number below a minimum `n`.
+(below that, quantization dominates).
+
+Both paths report a bootstrap CI and the sample count alongside every estimate,
+and both refuse to report a number below a minimum `n`. Which estimator
+produced a figure is part of the figure: they have different bias properties,
+and a reader comparing two numbers must be able to see that they were not
+produced the same way. Implementations feature-detect the breakdown rather than
+assuming it (`sqlite_master` for the table, presence of rows for the window) —
+the endpoint is undocumented and may withdraw it as readily as it added it.
 
 ### 3.3 Validating the unit model
 
@@ -235,20 +334,42 @@ samples before it can claim anything. That is the reason the sampler ships first
 
 ## 4. Product surface
 
-Slash command `/limits`, with subcommands:
+A single slash command, `/value`, rendering **one dedicated dashboard** rather
+than subcommands or an injection into Claude Code's own usage view. An earlier
+draft specified a `/limits` command with six subcommands (`now`, `week`,
+`value`, `capacity`, `drift`, `export`); that was replaced because the figures
+are not independent — capacity is what makes headroom meaningful, the weight
+fit is what makes capacity meaningful, and the sampler's health is what makes
+any of them trustworthy. Split across six screens, a reader sees a number
+without the thing that qualifies it.
 
-| Command | Output |
+One view, in dependency order:
+
+| Section | Output |
 |---|---|
-| `/limits` (= `now`) | current 5-hour and weekly %, reset times, burn rate, projected exhaustion, headroom in *tokens* using the current `Ĉ` |
-| `/limits week` | this week's consumption: tokens, $-equivalent, by model and project, versus estimated capacity |
-| `/limits value` | subscription value report — delivered $, realized multiple, ceiling, efficiency, month-over-month |
-| `/limits capacity` | the estimate itself: `Ĉ` per window kind with CI, n, R² of the unit model, fitted weights vs price ratios |
-| `/limits drift` | change-point report: detected limit changes with dates and magnitudes; "no change detected, n=…, sensitivity ±x%" when clean |
-| `/limits export [--csv\|--json]` | raw ledger + gauge series for external analysis |
+| `UTILIZATION` | current 5-hour / weekly / model-scoped %, reset times, staleness of the reading, headroom in dollars once `Ĉ` is known |
+| `SURFACE BREAKDOWN` | per-surface attribution (§2.2), which is what makes the shared pool measurable |
+| `VALUE` | delivered list-price dollars, plan cost, realized multiple, ceiling, efficiency, by model and by project |
+| `CAPACITY` | `Ĉ` per window kind with CI and `n` |
+| `WEIGHT MODEL` | the unit hypothesis (§3.3): fitted weights vs price ratios, R², `n` |
+| `DRIFT` | detected limit changes with dates and magnitudes; "insufficient data" until `n` suffices |
+| `SAMPLER HEALTH` | last success, consecutive failures, unknown keys — because a silent outage is invisible (§6.9) |
 
-Every figure that rests on an estimate is printed **with its uncertainty**. A
-number without enough data prints as `insufficient data (n=3, need ≥12)`, never
-as a point estimate.
+Output modes: terminal by default (works over SSH, instant), `--html` for the
+time series that only make sense as charts, `--json` for external analysis,
+which subsumes the old `export` subcommand. The HTML is a single self-contained
+file with hand-generated inline SVG — no CDN, no charting dependency, no
+network reference of any kind, so it renders from `file://` and cannot phone
+home.
+
+**The rule that governs every figure.** A number that rests on an estimate is
+printed *with its uncertainty*; a number that cannot be earned from the data
+prints as `insufficient data (n=3, need >= 12)` and never as a point estimate,
+a zero, or a dash. This extends to derived diagnostics: an R² from an
+underdetermined fit is not a weak answer but no answer, and is withheld on the
+same terms (§3.3). The slash command instructs the model to reproduce these
+verbatim, because the one failure this tool cannot survive is a confident
+figure that was never measured.
 
 ---
 
@@ -259,7 +380,7 @@ claude-value-tracker/
 ├── .claude-plugin/
 │   ├── plugin.json            # plugin manifest
 │   └── marketplace.json       # standard plugin marketplace manifest
-├── commands/limits.md         # the slash command
+├── skills/value/SKILL.md      # the slash command
 ├── hooks/sample.py            # gauge sampler (SessionStart + PostToolUse + Stop)
 ├── src/cltrack/
 │   ├── ingest.py    # transcript scan: incremental, offset-resumed, deduped
@@ -325,9 +446,16 @@ project slugs. **No message content, ever.** Local-only; nothing is uploaded.
 1. **Tool results are `type: "user"` lines**, not a distinct type. Any turn
    counting must exclude entries carrying `toolUseResult` / `tool_result`. This
    silently broke a Stop hook once.
-2. **Usage-endpoint schema drift.** `seven_day_<model>` went `null` and was
-   replaced by `limits[]` keyed on `scope.model.display_name` (`id` is `null`).
-   Parse defensively; archive raw.
+2. **Usage-endpoint schema drift — the shapes COEXIST.** `seven_day_<model>`
+   reads `null` while `limits[]` carries the same buckets keyed on
+   `scope.model.display_name` (`id` is `null`). An earlier draft of this spec
+   recorded the array as having *replaced* the flat keys; it did not. Both ship
+   in one response, so a parser that walks both without reconciling emits two
+   readings per pool-wide bucket. Observed live: one sample wrote 5 rows where
+   3 were correct — `five_hour` and `seven_day` each doubled, while the
+   `weekly_scoped` Fable bucket did not, because it exists *only* in the array.
+   That asymmetry is the tell. Parse defensively; archive raw; reconcile on
+   `(kind, scope_model)` before writing.
 3. **Stale-cache trap.** A cache whose timestamp is rewritten on every render
    looks fresh while never actually refetching. Gate the refetch on the stored
    sample's own timestamp, never on a file's mtime.
@@ -343,8 +471,11 @@ project slugs. **No message content, ever.** Local-only; nothing is uploaded.
 7. **Transcript pruning.** Claude Code deletes old sessions — the ledger starts
    some weeks back. Once ingested into SQLite the rows survive pruning, which
    is an argument for ingesting early and often.
-8. **Shared quota pool** with claude.ai and Cowork (§3.2) — handled by the
-   one-sided estimator, and surfaced as a `contaminated` flag per window.
+8. **Shared quota pool** with claude.ai and Cowork (§3.2). Now *measured*
+   rather than bounded: `seven_day_breakdown` attributes the 7-day window per
+   surface, so the estimator divides the contamination out instead of skirting
+   it with a quantile. The 5-hour window has no breakdown and still falls back
+   to the one-sided estimator. Surfaced as a `contaminated` flag per window.
 9. **A silent sampler is worse than a loud crash.** The hook must always exit 0
    so it can never break a session — which means a broken sampler produces no
    error anyone sees, and utilization history cannot be backfilled, so the loss
@@ -359,13 +490,20 @@ project slugs. **No message content, ever.** Local-only; nothing is uploaded.
 11. **Model IDs churn.** `claude-opus-4-6/4-7/4-8/5`, `sonnet-4-6/5`, `fable-5-1`
    all appear in a single install's history. Unknown model ID → price lookup misses
    → fail loudly, never silently price at zero.
+12. **A UNIQUE index does not dedupe NULLs.** SQLite treats NULLs as distinct in
+   a unique index, exactly as it permits NULL in a rowid table's PRIMARY KEY.
+   `gauge_samples.scope_model` is NULL for every pool-wide bucket — i.e. the
+   common case — so a naive `UNIQUE(ts, kind, scope_model)` silently fails to
+   constrain the rows it most needs to. Index on `COALESCE(scope_model, '')`.
+   The same trap already bit `requests.message_id` once.
 
 ---
 
 ## 7. Acceptance criteria
 
-1. `/limits` renders current state in < 300 ms warm, with no API call when a
-   fresh sample (< 60 s) exists.
+1. `/value` renders current state in < 300 ms warm, with no API call when a
+   fresh sample exists. Status: **met** (renders from the local store; the
+   sampler is the only component that calls the endpoint).
 2. Ingest of a multi-hundred-MB transcript set completes in < 60 s cold, and an
    incremental run in < 1 s.
 3. **Parser fidelity** (restated 2026-09-21 — the original wording wrongly
@@ -376,9 +514,25 @@ project slugs. **No message content, ever.** Local-only; nothing is uploaded.
    fall below 1.0 and are excluded. The deduplicated ledger, which is what every
    downstream figure uses, must then be materially smaller; if dedup removes
    nothing, dedup is broken. Status: **met** (1.000 on 15/15 intact days).
-4. `/limits capacity` reports `Ĉ` with a CI, `n`, and the unit-model R²; and
-   states plainly which of the three §3.3 outcomes holds.
-5. `/limits drift` correctly reports "insufficient data" until `n` suffices,
-   and is validated against a synthetic series with a known injected step.
+4. The `CAPACITY` and `WEIGHT MODEL` sections report `Ĉ` with a CI and `n`,
+   and state plainly which of the three §3.3 outcomes holds. Neither may print
+   a figure it has not earned: with fewer windows than free weights the fit is
+   underdetermined and must withhold both weights and R² rather than scoring a
+   degenerate solution. Status: **met** (observed `R2 -0.521, n=4` before the
+   gate; now `insufficient data (n=4, need >= 15)`).
+5. The `DRIFT` section correctly reports "insufficient data" until `n`
+   suffices, and is validated against a synthetic series with a known injected
+   step.
 6. No message content is written to disk by any code path (test-enforced).
-7. The hook adds < 20 ms to a tool call and never blocks or errors a session.
+7. The hook adds < 20 ms to a tool call, never blocks or errors a session,
+   and is **silent on the normal path** — an observer that writes to stderr on
+   every sample is a nuisance that trains the user to ignore it. Status:
+   **met**.
+8. **Fixture fidelity.** The hand-written usage-payload fixture is checked
+   against the real archived payload (key sets, types, `limits[]` and breakdown
+   fields) whenever a local database exists, and skips honestly when none does.
+   Values are never compared, so no personal usage data enters this repository.
+   Status: **met** — added after a worker built the fixture from a prose
+   description rather than the archived bytes, which is the exact mechanism by
+   which three earlier builds passed their own tests while broken against
+   production.

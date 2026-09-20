@@ -86,3 +86,29 @@ def test_long_context_premium_is_still_unconfirmed():
     updates the price model, not an accident.
     """
     assert pricing.LONG_CONTEXT_PREMIUM_CONFIRMED is False
+
+
+def test_synthetic_model_prices_at_zero_without_a_price_entry():
+    """`<synthetic>` records are placeholders, not API calls.
+
+    They appear in real transcripts (23 on the reference install) and would
+    otherwise raise UnknownModelError and crash the whole report.
+    """
+    assert pricing.weighted_cost_usd("<synthetic>", {}) == 0.0
+    assert pricing.weighted_cost_usd("<synthetic>", {"input": 0, "output": 0}) == 0.0
+
+
+def test_synthetic_model_with_tokens_is_fatal():
+    """The zero-token invariant is asserted, not assumed.
+
+    If a placeholder ever carries real tokens the assumption has broken, and
+    returning 0.0 would silently understate the ledger.
+    """
+    with pytest.raises(pricing.SyntheticModelHasTokens):
+        pricing.weighted_cost_usd("<synthetic>", {"input": 1})
+
+
+def test_unknown_model_is_still_fatal():
+    """Guard against the non-billable list becoming a silent catch-all."""
+    with pytest.raises(pricing.UnknownModelError):
+        pricing.weighted_cost_usd("claude-not-a-real-model", {"input": 1})

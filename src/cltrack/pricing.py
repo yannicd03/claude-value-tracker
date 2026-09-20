@@ -103,11 +103,36 @@ def price_for(model: str) -> Price:
         ) from exc
 
 
+#: Placeholder model ids Claude Code writes for records that are not API calls.
+#: Observed live: 23 `<synthetic>` records, all with every token class at zero.
+#: They are not billable and have no price, but they must not be priced at zero
+#: by accident either - so they are listed explicitly, and the zero-token
+#: invariant is asserted rather than assumed (see `weighted_cost_usd`).
+NON_BILLABLE_MODELS = frozenset({"<synthetic>"})
+
+
+class SyntheticModelHasTokens(ValueError):
+    """A placeholder record carried real tokens.
+
+    Deliberately fatal for the same reason `UnknownModelError` is: it means the
+    zero-token assumption behind `NON_BILLABLE_MODELS` has stopped holding, and
+    silently dropping those tokens would understate the ledger.
+    """
+
+
 def weighted_cost_usd(model: str, tokens: dict[str, int]) -> float:
     """W(r) from SPEC.md 3.1 - the price-weighted ledger value of one request.
 
     `tokens` maps TOKEN_CLASSES to counts; absent classes count as zero.
     """
+    if normalise_model(model) in NON_BILLABLE_MODELS:
+        total = sum(tokens.get(cls, 0) for cls in TOKEN_CLASSES)
+        if total:
+            raise SyntheticModelHasTokens(
+                f"model {model!r} is listed non-billable but carries {total} "
+                "tokens; it now needs a real price entry"
+            )
+        return 0.0
     p = price_for(model)
     return sum(
         getattr(p, cls) * tokens.get(cls, 0) / 1_000_000.0 for cls in TOKEN_CLASSES
