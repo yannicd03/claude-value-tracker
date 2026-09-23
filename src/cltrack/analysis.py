@@ -18,22 +18,31 @@ import os
 import sqlite3
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any, Sequence
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
 from . import config, pricing
 from .model import (
+    DailyValue,
     Dashboard,
+    DrainBucket,
+    DrainProfile,
     DriftPoint,
     Estimate,
     Insufficient,
+    PacePoint,
     SamplerHealth,
+    SpendGrid,
     SurfaceShare,
     UsageNow,
     ValueReport,
+    ValueSeries,
     WeightFit,
+    WindowPace,
     WindowStat,
 )
 
@@ -53,6 +62,23 @@ _BOOTSTRAP_RESAMPLES = 2_000
 _BOOTSTRAP_SEED = 20260921
 _DEFAULT_INTERVAL_SECONDS = config.DEFAULT_MIN_INTERVAL_SECONDS
 _BREAKDOWN_TABLE = "usage_breakdown"
+_RESET_TOLERANCE_SECONDS = 120.0
+_MIN_DRAIN_INCREMENTS = 6
+_MIN_DRAIN_POINTS = 10
+_MAX_DRAIN_GAP_SECONDS = 90.0 * 60.0
+
+
+def _window_length_seconds(kind: str) -> float:
+    return 5.0 * 3600.0 if kind == "five_hour" else 7.0 * 86_400.0
+
+
+@dataclass(frozen=True)
+class _GaugeSample:
+    row_id: int
+    ts: float
+    percent: float
+    resets_at: float | None
+    source: str | None
 
 
 @dataclass
@@ -65,6 +91,9 @@ class _GaugeGroup:
     first_ts: float
     last_ts: float
     p_end: float
+    p_end_ts: float
+    p_end_source: str | None
+    samples: list[_GaugeSample] = field(default_factory=list)
     start_ts: float = 0.0
 
 
@@ -416,10 +445,12 @@ def _share_for_window(
     return min(1.0, max(0.0, float(np.mean(shares))))
 
 
-def _gauge_groups(conn: sqlite3.Connection, kind: str) -> list[_GaugeGroup]:
+def _grouped_gauge_samples(
+    conn: sqlite3.Connection, kind: str
+) -> dict[str | None, list[_GaugeGroup]]:
     rows = conn.execute(
         """
-        SELECT ts, kind, scope_model, percent, resets_at
+        SELECT id, ts, kind, scope_model, percent, resets_at, source
         FROM gauge_samples
         WHERE kind = ?
         ORDER BY scope_model, ts, id
@@ -430,7 +461,7 @@ def _gauge_groups(conn: sqlite3.Connection, kind: str) -> list[_GaugeGroup]:
     for row in rows:
         by_scope[row["scope_model"]].append(row)
 
-    groups: list[_GaugeGroup] = []
+    grouped: dict[str | None, list[_GaugeGroup]] = {}
     for scope_model, scoped_rows in by_scope.items():
         current: _GaugeGroup | None = None
         scoped_groups: list[_GaugeGroup] = []
@@ -438,7 +469,24 @@ def _gauge_groups(conn: sqlite3.Connection, kind: str) -> list[_GaugeGroup]:
             ts = float(row["ts"])
             percent = float(row["percent"])
             resets_at = _float_or_none(row["resets_at"])
-            if current is None or not _same_number(current.resets_at, resets_at):
+            sample = _GaugeSample(
+                row_id=int(row["id"]),
+                ts=ts,
+                percent=percent,
+                resets_at=resets_at,
+                source=str(row["source"]) if row["source"] is not None else None,
+            )
+            same_window = (
+                current is not None
+                and (
+                    current.resets_at is None
+                    and resets_at is None
+                    or current.resets_at is not None
+                    and resets_at is not None
+                    and abs(current.resets_at - resets_at) <= _RESET_TOLERANCE_SECONDS
+                )
+            )
+            if not same_window:
                 if current is not None:
                     scoped_groups.append(current)
                 current = _GaugeGroup(
@@ -448,47 +496,247 @@ def _gauge_groups(conn: sqlite3.Connection, kind: str) -> list[_GaugeGroup]:
                     first_ts=ts,
                     last_ts=ts,
                     p_end=percent,
+                    p_end_ts=ts,
+                    p_end_source=sample.source,
+                    samples=[sample],
                     start_ts=ts,
                 )
             else:
                 current.last_ts = ts
-                current.p_end = max(current.p_end, percent)
+                current.samples.append(sample)
+                if percent > current.p_end or (
+                    percent == current.p_end and ts >= current.p_end_ts
+                ):
+                    current.p_end = percent
+                    current.p_end_ts = ts
+                    current.p_end_source = sample.source
         if current is not None:
             scoped_groups.append(current)
 
-        # The last run is the live window.  It is intentionally excluded even
-        # when its reset timestamp is in the past: without a later observation
-        # we cannot prove that the ledger/gauge pairing is complete.
-        for index, group in enumerate(scoped_groups[:-1]):
+        grouped[scope_model] = scoped_groups
+    return grouped
+
+
+def _set_group_starts(scoped_groups: Sequence[_GaugeGroup], kind: str) -> None:
+    length = _window_length_seconds(kind)
+    for index, group in enumerate(scoped_groups):
+        if group.resets_at is None:
+            group.start_ts = group.first_ts
+            continue
+        previous_reset = (
+            _float_or_none(scoped_groups[index - 1].resets_at)
+            if index
+            else None
+        )
+        boundary_start = float(group.resets_at) - length
+        group.start_ts = max(
+            boundary_start,
+            previous_reset if previous_reset is not None else boundary_start,
+        )
+
+
+def _gauge_groups(
+    conn: sqlite3.Connection,
+    kind: str,
+    *,
+    include_live: bool = False,
+    now: float | None = None,
+) -> list[_GaugeGroup]:
+    grouped = _grouped_gauge_samples(conn, kind)
+    current_time = time.time() if now is None else float(now)
+    groups: list[_GaugeGroup] = []
+    for scoped_groups in grouped.values():
+        _set_group_starts(scoped_groups, kind)
+        for group in scoped_groups:
             if group.resets_at is None:
                 continue
-            if index:
-                previous_reset = scoped_groups[index - 1].resets_at
-            else:
-                previous_reset = None
-            start_ts = previous_reset if previous_reset is not None else group.first_ts
-            end_ts = group.resets_at
-            if end_ts <= start_ts:
-                start_ts = group.first_ts
-            group.start_ts = start_ts
+            if not include_live and float(group.resets_at) > current_time:
+                continue
             groups.append(group)
+
     groups.sort(key=lambda item: (item.start_ts, item.scope_model or ""))
     return groups
 
 
+class _LedgerIndex:
+    """Price the request ledger once and answer interval sums by search.
+
+    The request rows remain available for token/model consumers, while the
+    numeric prefix arrays keep the hot per-window paths independent of SQLite
+    queries and repeated pricing calls.
+    """
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.rows = conn.execute(
+            """
+            SELECT ts, request_id, message_id, model, project, cc_version,
+                   input, cache_write_5m, cache_write_1h, cache_read, output
+            FROM requests
+            ORDER BY ts, request_id, message_id
+            """
+        ).fetchall()
+        self.timestamps = np.asarray(
+            [float(row["ts"]) for row in self.rows], dtype=float
+        )
+        self.models = tuple(str(row["model"]) for row in self.rows)
+        self.costs = np.asarray(
+            [_request_cost(row) for row in self.rows], dtype=float
+        )
+        self._cost_prefix = np.concatenate(
+            (np.asarray([0.0]), np.cumsum(self.costs, dtype=float))
+        )
+        self._count_prefix = np.concatenate(
+            (np.asarray([0], dtype=np.int64), np.cumsum(
+                np.ones(len(self.rows), dtype=np.int64)
+            ))
+        )
+        self._scope_prefixes: dict[
+            str, tuple[np.ndarray, np.ndarray]
+        ] = {}
+
+    def _prefixes_for_scope(
+        self, scope_model: str | None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if scope_model is None:
+            return self._cost_prefix, self._count_prefix
+        cached = self._scope_prefixes.get(scope_model)
+        if cached is not None:
+            return cached
+        matches = np.fromiter(
+            (_model_matches_scope(model, scope_model) for model in self.models),
+            dtype=bool,
+            count=len(self.models),
+        )
+        cost_prefix = np.concatenate(
+            (np.asarray([0.0]), np.cumsum(np.where(matches, self.costs, 0.0)))
+        )
+        count_prefix = np.concatenate(
+            (
+                np.asarray([0], dtype=np.int64),
+                np.cumsum(matches.astype(np.int64), dtype=np.int64),
+            )
+        )
+        self._scope_prefixes[scope_model] = (cost_prefix, count_prefix)
+        return cost_prefix, count_prefix
+
+    def _bounds(
+        self,
+        start_ts: float,
+        end_ts: float,
+        *,
+        start_inclusive: bool,
+        end_inclusive: bool,
+    ) -> tuple[int, int]:
+        start_side = "left" if start_inclusive else "right"
+        end_side = "right" if end_inclusive else "left"
+        return (
+            int(np.searchsorted(self.timestamps, start_ts, side=start_side)),
+            int(np.searchsorted(self.timestamps, end_ts, side=end_side)),
+        )
+
+    def dollars_and_count(
+        self,
+        start_ts: float,
+        end_ts: float,
+        scope_model: str | None = None,
+        *,
+        start_inclusive: bool = True,
+        end_inclusive: bool = False,
+    ) -> tuple[float, int]:
+        lo, hi = self._bounds(
+            start_ts,
+            end_ts,
+            start_inclusive=start_inclusive,
+            end_inclusive=end_inclusive,
+        )
+        cost_prefix, count_prefix = self._prefixes_for_scope(scope_model)
+        return (
+            float(cost_prefix[hi] - cost_prefix[lo]),
+            int(count_prefix[hi] - count_prefix[lo]),
+        )
+
+    def rows_between(
+        self,
+        start_ts: float,
+        end_ts: float,
+        scope_model: str | None = None,
+        *,
+        start_inclusive: bool = True,
+        end_inclusive: bool = False,
+    ) -> list[sqlite3.Row]:
+        lo, hi = self._bounds(
+            start_ts,
+            end_ts,
+            start_inclusive=start_inclusive,
+            end_inclusive=end_inclusive,
+        )
+        if scope_model is None:
+            return list(self.rows[lo:hi])
+        return [
+            row
+            for row, model in zip(self.rows[lo:hi], self.models[lo:hi], strict=False)
+            if _model_matches_scope(model, scope_model)
+        ]
+
+    def rows_and_costs_between(
+        self,
+        start_ts: float,
+        end_ts: float,
+        scope_model: str | None = None,
+        *,
+        start_inclusive: bool = True,
+        end_inclusive: bool = False,
+    ) -> list[tuple[sqlite3.Row, float]]:
+        lo, hi = self._bounds(
+            start_ts,
+            end_ts,
+            start_inclusive=start_inclusive,
+            end_inclusive=end_inclusive,
+        )
+        if scope_model is None:
+            return list(zip(self.rows[lo:hi], self.costs[lo:hi], strict=False))
+        return [
+            (row, float(cost))
+            for row, model, cost in zip(
+                self.rows[lo:hi],
+                self.models[lo:hi],
+                self.costs[lo:hi],
+                strict=False,
+            )
+            if _model_matches_scope(model, scope_model)
+        ]
+
+
 def _request_rows_for_window(
-    conn: sqlite3.Connection, window: WindowStat
+    conn: sqlite3.Connection,
+    window: WindowStat,
+    *,
+    ledger: _LedgerIndex | None = None,
+    end_ts: float | None = None,
+    start_inclusive: bool = True,
+    end_inclusive: bool = False,
 ) -> list[sqlite3.Row]:
+    requested_end = window.end_ts if end_ts is None else float(end_ts)
+    if ledger is not None:
+        return ledger.rows_between(
+            window.start_ts,
+            requested_end,
+            window.scope_model,
+            start_inclusive=start_inclusive,
+            end_inclusive=end_inclusive,
+        )
     rows = conn.execute(
         """
         SELECT ts, model, project, cc_version,
                input, cache_write_5m, cache_write_1h, cache_read, output
         FROM requests
-        WHERE ts >= ? AND ts < ?
+        WHERE ts >= ? AND ts {end_operator} ?
         ORDER BY ts, request_id, message_id
-        """,
-        (window.start_ts, window.end_ts),
+        """.format(end_operator="<=" if end_inclusive else "<"),
+        (window.start_ts, requested_end),
     ).fetchall()
+    if not start_inclusive:
+        rows = [row for row in rows if float(row["ts"]) > window.start_ts]
     if window.scope_model is None:
         return list(rows)
     scoped: list[sqlite3.Row] = []
@@ -504,8 +752,12 @@ def _request_cost(row: sqlite3.Row) -> float:
 
 
 def _windows_with_breakdowns(
-    conn: sqlite3.Connection, kind: str
+    conn: sqlite3.Connection,
+    kind: str,
+    *,
+    ledger: _LedgerIndex | None = None,
 ) -> list[WindowStat]:
+    ledger = ledger or _LedgerIndex(conn)
     records = _load_breakdown_records(conn)
     result: list[WindowStat] = []
     for group in _gauge_groups(conn, kind):
@@ -520,8 +772,12 @@ def _windows_with_breakdowns(
             p_end=group.p_end,
             n_requests=0,
         )
-        request_rows = _request_rows_for_window(conn, window)
-        cost = sum(_request_cost(row) for row in request_rows)
+        cost, n_requests = ledger.dollars_and_count(
+            start_ts,
+            group.p_end_ts,
+            group.scope_model,
+            end_inclusive=True,
+        )
         share = _share_for_window(records, window) if records else None
         p_fraction = window.p_end / 100.0
         c_hat = cost / p_fraction if p_fraction > 0 else None
@@ -538,21 +794,30 @@ def _windows_with_breakdowns(
                 claude_code_share=share,
                 c_hat=float(c_hat) if c_hat is not None else None,
                 contaminated=share is not None and share < 1.0 - 1e-9,
-                n_requests=len(request_rows),
+                n_requests=n_requests,
+                from_rejection=(group.p_end_source or "").lower() == "rejection",
             )
         )
     return result
 
 
+def _build_windows(
+    conn: sqlite3.Connection,
+    kind: str,
+    *,
+    ledger: _LedgerIndex | None = None,
+) -> list[WindowStat]:
+    return _windows_with_breakdowns(conn, kind, ledger=ledger)
+
+
 def build_windows(conn: sqlite3.Connection, kind: str) -> list[WindowStat]:
     """Return completed gauge-defined windows for ``kind``.
 
-    The live tail is omitted.  This matters more than it looks: including a
-    partially observed window would systematically make the capacity estimate
-    too small.
+    A window is complete once its reset boundary is in the past.  A future
+    reset is the live tail and is omitted.
     """
 
-    return _windows_with_breakdowns(conn, kind)
+    return _build_windows(conn, kind, ledger=_LedgerIndex(conn))
 
 
 def _bootstrap_ci(
@@ -574,7 +839,11 @@ def _capacity_insufficient(have: int, reason: str) -> Insufficient:
 
 
 def estimate_capacity(
-    conn: sqlite3.Connection, kind: str, scope_model: str | None = None
+    conn: sqlite3.Connection,
+    kind: str,
+    scope_model: str | None = None,
+    *,
+    _ledger: _LedgerIndex | None = None,
 ) -> Estimate | Insufficient:
     """Estimate a shared-pool capacity from completed windows.
 
@@ -587,7 +856,7 @@ def estimate_capacity(
 
     windows = [
         window
-        for window in build_windows(conn, kind)
+        for window in _build_windows(conn, kind, ledger=_ledger)
         if _window_scope_matches(window.scope_model, scope_model)
     ]
     usable = [
@@ -642,11 +911,21 @@ def estimate_capacity(
 
 
 def _window_tokens(
-    conn: sqlite3.Connection, window: WindowStat
+    conn: sqlite3.Connection,
+    window: WindowStat,
+    *,
+    ledger: _LedgerIndex | None = None,
+    end_ts: float | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     totals = np.zeros(len(pricing.TOKEN_CLASSES), dtype=float)
     models: list[str] = []
-    for row in _request_rows_for_window(conn, window):
+    for row in _request_rows_for_window(
+        conn,
+        window,
+        ledger=ledger,
+        end_ts=end_ts,
+        end_inclusive=end_ts is not None,
+    ):
         models.append(str(row["model"]))
         for index, token_class in enumerate(pricing.TOKEN_CLASSES):
             totals[index] += float(row[token_class] or 0)
@@ -703,14 +982,32 @@ def _representative_model(models_by_window: Sequence[Sequence[str]]) -> str | No
     return max(counts, key=lambda model: (counts[model], model))
 
 
-def fit_weights(conn: sqlite3.Connection, kind: str) -> WeightFit:
+def fit_weights(
+    conn: sqlite3.Connection,
+    kind: str,
+    *,
+    _ledger: _LedgerIndex | None = None,
+) -> WeightFit:
     """Fit the five token-class weights against completed windows."""
 
-    windows = build_windows(conn, kind)
+    windows = _build_windows(conn, kind, ledger=_ledger)
+    peak_timestamps = {
+        (group.scope_model, group.start_ts, float(group.resets_at)): group.p_end_ts
+        for group in _gauge_groups(conn, kind)
+        if group.resets_at is not None
+    }
     rows: list[tuple[np.ndarray, float]] = []
     models_by_window: list[list[str]] = []
     for window in windows:
-        tokens, models = _window_tokens(conn, window)
+        peak_ts = peak_timestamps.get(
+            (window.scope_model, window.start_ts, window.end_ts)
+        )
+        tokens, models = _window_tokens(
+            conn,
+            window,
+            ledger=_ledger,
+            end_ts=peak_ts,
+        )
         if float(np.sum(tokens)) <= 0 or not math.isfinite(window.p_end):
             continue
         rows.append((tokens, float(window.p_end)))
@@ -889,11 +1186,14 @@ def _binary_changes(
 
 
 def detect_drift(
-    conn: sqlite3.Connection, kind: str
+    conn: sqlite3.Connection,
+    kind: str,
+    *,
+    _ledger: _LedgerIndex | None = None,
 ) -> tuple[list[DriftPoint], Insufficient | None]:
     """Detect stable level changes in the per-window capacity series."""
 
-    windows = build_windows(conn, kind)
+    windows = _build_windows(conn, kind, ledger=_ledger)
     by_scope: dict[str | None, list[WindowStat]] = defaultdict(list)
     for window in windows:
         if window.p_end < 20.0 or window.p_end <= 0:
@@ -961,28 +1261,38 @@ def detect_drift(
 
 
 def _period_windows(
-    conn: sqlite3.Connection, start_ts: float, end_ts: float
+    conn: sqlite3.Connection,
+    start_ts: float,
+    end_ts: float,
+    *,
+    ledger: _LedgerIndex | None = None,
 ) -> tuple[str, list[WindowStat]]:
     weekly = [
         window
-        for window in build_windows(conn, "seven_day")
+        for window in _build_windows(conn, "seven_day", ledger=ledger)
         if window.end_ts > start_ts and window.end_ts <= end_ts
     ]
     if weekly:
         return "seven_day", weekly
     short = [
         window
-        for window in build_windows(conn, "five_hour")
+        for window in _build_windows(conn, "five_hour", ledger=ledger)
         if window.end_ts > start_ts and window.end_ts <= end_ts
     ]
     return "five_hour", short
 
 
 def _ceiling_for_period(
-    conn: sqlite3.Connection, start_ts: float, end_ts: float
+    conn: sqlite3.Connection,
+    start_ts: float,
+    end_ts: float,
+    *,
+    ledger: _LedgerIndex | None = None,
 ) -> Estimate | Insufficient:
-    kind, period_windows = _period_windows(conn, start_ts, end_ts)
-    capacity = estimate_capacity(conn, kind)
+    kind, period_windows = _period_windows(
+        conn, start_ts, end_ts, ledger=ledger
+    )
+    capacity = estimate_capacity(conn, kind, _ledger=ledger)
     if isinstance(capacity, Insufficient):
         return capacity
     count = len(period_windows)
@@ -1008,24 +1318,35 @@ def value_report(
     start_ts: float,
     end_ts: float,
     cfg: config.Config,
+    *,
+    _ledger: _LedgerIndex | None = None,
 ) -> ValueReport:
     """Calculate list-price value for the deduplicated request ledger."""
 
-    rows = conn.execute(
-        """
-        SELECT ts, model, project,
-               input, cache_write_5m, cache_write_1h, cache_read, output
-        FROM requests
-        WHERE ts >= ? AND ts <= ?
-        ORDER BY ts, request_id, message_id
-        """,
-        (start_ts, end_ts),
-    ).fetchall()
+    if _ledger is not None:
+        row_costs = _ledger.rows_and_costs_between(
+            start_ts,
+            end_ts,
+            start_inclusive=True,
+            end_inclusive=True,
+        )
+        rows = [row for row, _ in row_costs]
+    else:
+        rows = conn.execute(
+            """
+            SELECT ts, model, project,
+                   input, cache_write_5m, cache_write_1h, cache_read, output
+            FROM requests
+            WHERE ts >= ? AND ts <= ?
+            ORDER BY ts, request_id, message_id
+            """,
+            (start_ts, end_ts),
+        ).fetchall()
+        row_costs = [(row, _request_cost(row)) for row in rows]
     by_model: dict[str, float] = defaultdict(float)
     by_project: dict[str, float] = defaultdict(float)
     delivered = 0.0
-    for row in rows:
-        cost = _request_cost(row)
+    for row, cost in row_costs:
         model = str(row["model"])
         project = str(row["project"]) if row["project"] else "(unknown)"
         delivered += cost
@@ -1041,7 +1362,9 @@ def value_report(
         if plan_cost_usd is not None and plan_cost_usd > 0
         else None
     )
-    ceiling = _ceiling_for_period(conn, start_ts, end_ts)
+    ceiling = _ceiling_for_period(
+        conn, start_ts, end_ts, ledger=_ledger
+    )
     efficiency = None
     if isinstance(ceiling, Estimate) and ceiling.value > 0:
         efficiency = delivered / ceiling.value
@@ -1066,7 +1389,7 @@ def value_report(
 def _latest_gauge_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     rows = conn.execute(
         """
-        SELECT ts, kind, scope_model, percent, resets_at
+        SELECT id, ts, kind, scope_model, percent, resets_at
         FROM gauge_samples
         ORDER BY ts DESC, id DESC
         """
@@ -1081,31 +1404,38 @@ def _latest_gauge_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
 def _current_start(
     conn: sqlite3.Connection, kind: str, scope_model: str | None, latest: sqlite3.Row
 ) -> float:
-    rows = conn.execute(
-        """
-        SELECT ts, resets_at
-        FROM gauge_samples
-        WHERE kind = ? AND scope_model IS ?
-        ORDER BY ts, id
-        """,
-        (kind, scope_model),
-    ).fetchall()
+    latest_id = int(latest["id"]) if "id" in latest.keys() else None
+    candidates = [
+        group
+        for group in _gauge_groups(conn, kind, include_live=True)
+        if _scope_equal(group.scope_model, scope_model)
+        and any(
+            (
+                sample.row_id == latest_id
+                if latest_id is not None
+                else sample.ts == float(latest["ts"])
+            )
+            for sample in group.samples
+        )
+    ]
+    if candidates:
+        return candidates[-1].start_ts
+
     current_reset = _float_or_none(latest["resets_at"])
-    first_ts = float(latest["ts"])
-    previous_reset: float | None = None
-    for row in rows:
-        row_reset = _float_or_none(row["resets_at"])
-        if _same_number(row_reset, current_reset):
-            if previous_reset is not None:
-                return previous_reset
-            return first_ts
-        previous_reset = row_reset
-        first_ts = float(row["ts"])
-    return first_ts
+    return (
+        float(current_reset) - _window_length_seconds(kind)
+        if current_reset is not None
+        else float(latest["ts"])
+    )
 
 
 def _burn_rate(
-    conn: sqlite3.Connection, kind: str, scope_model: str | None, latest: sqlite3.Row
+    conn: sqlite3.Connection,
+    kind: str,
+    scope_model: str | None,
+    latest: sqlite3.Row,
+    *,
+    ledger: _LedgerIndex | None = None,
 ) -> float | None:
     sampled_at = float(latest["ts"])
     start = _current_start(conn, kind, scope_model, latest)
@@ -1120,11 +1450,23 @@ def _burn_rate(
         w_usd=0.0,
         p_end=float(latest["percent"]),
     )
-    cost = sum(_request_cost(row) for row in _request_rows_for_window(conn, window))
+    if ledger is not None:
+        cost, _ = ledger.dollars_and_count(
+            start,
+            sampled_at,
+            scope_model,
+            end_inclusive=True,
+        )
+    else:
+        cost = sum(_request_cost(row) for row in _request_rows_for_window(conn, window))
     return cost / elapsed_hours
 
 
-def usage_now(conn: sqlite3.Connection) -> list[UsageNow]:
+def usage_now(
+    conn: sqlite3.Connection,
+    *,
+    _ledger: _LedgerIndex | None = None,
+) -> list[UsageNow]:
     """Return the newest sample for each gauge bucket."""
 
     now = time.time()
@@ -1133,7 +1475,7 @@ def usage_now(conn: sqlite3.Connection) -> list[UsageNow]:
         kind = str(row["kind"])
         scope_model = row["scope_model"]
         sampled_at = float(row["ts"])
-        capacity = estimate_capacity(conn, kind, scope_model)
+        capacity = estimate_capacity(conn, kind, scope_model, _ledger=_ledger)
         headroom: Estimate | Insufficient | None
         burn: float | None = None
         projected: float | None = None
@@ -1146,7 +1488,7 @@ def usage_now(conn: sqlite3.Connection) -> list[UsageNow]:
                 n=capacity.n,
                 method=f"{capacity.method}; current headroom",
             )
-            burn = _burn_rate(conn, kind, scope_model, row)
+            burn = _burn_rate(conn, kind, scope_model, row, ledger=_ledger)
             if burn is not None and burn > 0:
                 projected = sampled_at + headroom.value / burn * 3600.0
         else:
@@ -1165,6 +1507,79 @@ def usage_now(conn: sqlite3.Connection) -> list[UsageNow]:
             )
         )
     return result
+
+
+def window_pace(
+    conn: sqlite3.Connection,
+    *,
+    now: float | None = None,
+) -> list[WindowPace]:
+    """Return gauge samples in the latest live window for each gauge bucket."""
+
+    current_time = time.time() if now is None else float(now)
+    kinds = {
+        str(row[0])
+        for row in conn.execute("SELECT DISTINCT kind FROM gauge_samples")
+        if row[0]
+    }
+    latest: dict[tuple[str, str | None], _GaugeGroup] = {}
+    for kind in kinds:
+        for group in _gauge_groups(
+            conn,
+            kind,
+            include_live=True,
+            now=current_time,
+        ):
+            key = (group.kind, group.scope_model)
+            previous = latest.get(key)
+            if previous is None or (
+                group.last_ts,
+                group.start_ts,
+                float(group.resets_at),
+            ) > (
+                previous.last_ts,
+                previous.start_ts,
+                float(previous.resets_at),
+            ):
+                latest[key] = group
+
+    result: list[WindowPace] = []
+    for group in latest.values():
+        if group.resets_at is None or float(group.resets_at) <= current_time:
+            continue
+        resets_at = float(group.resets_at)
+        start_ts = float(group.start_ts)
+        length = _window_length_seconds(group.kind)
+        points = [
+            PacePoint(
+                ts=sample.ts,
+                percent=sample.percent,
+                elapsed_pct=min(
+                    100.0,
+                    max(0.0, 100.0 * (sample.ts - start_ts) / length),
+                ),
+            )
+            for sample in sorted(group.samples, key=lambda item: (item.ts, item.row_id))
+        ]
+        result.append(
+            WindowPace(
+                kind=group.kind,
+                scope_model=group.scope_model,
+                start_ts=start_ts,
+                resets_at=resets_at,
+                points=points,
+            )
+        )
+
+    kind_order = {"five_hour": 0, "seven_day": 1, "weekly_scoped": 2}
+    return sorted(
+        result,
+        key=lambda pace: (
+            kind_order.get(pace.kind, 99),
+            pace.kind,
+            pace.scope_model or "",
+        ),
+    )
 
 
 def _display_surface(surface: str) -> str:
@@ -1280,6 +1695,319 @@ def sampler_health(
     )
 
 
+def _system_timezone() -> tzinfo:
+    """Return the system zone with historical DST rules when available."""
+
+    configured = os.environ.get("TZ", "").strip()
+    if configured and not configured.startswith("/"):
+        try:
+            return ZoneInfo(configured.lstrip(":"))
+        except Exception:
+            pass
+    try:
+        localtime = os.path.realpath("/etc/localtime")
+        marker = "/zoneinfo/"
+        if marker in localtime:
+            return ZoneInfo(localtime.split(marker, 1)[1])
+    except Exception:
+        pass
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def _resolve_timezone(tz: tzinfo | None) -> tzinfo:
+    return _system_timezone() if tz is None else tz
+
+
+def _tz_name(tz: tzinfo) -> str:
+    key = getattr(tz, "key", None)
+    if key:
+        return str(key)
+    try:
+        name = tz.tzname(datetime.now(tz))
+    except Exception:
+        name = None
+    return str(name or tz)
+
+
+def _local_datetime(timestamp: float, tz: tzinfo) -> datetime:
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc).astimezone(tz)
+
+
+def _midnight_timestamp(day: date, tz: tzinfo) -> float:
+    return datetime(day.year, day.month, day.day, tzinfo=tz).timestamp()
+
+
+def _plan_series_fields(
+    cfg: config.Config, tz: tzinfo
+) -> tuple[float | None, float | None]:
+    plan = getattr(cfg, "plan", None)
+    amount_usd: float | None = None
+    if plan is not None:
+        try:
+            amount_usd = _float_or_none(plan.amount_usd())
+        except Exception:
+            amount_usd = None
+    plan_usd_per_day = (
+        amount_usd * 12.0 / 365.25 if amount_usd is not None else None
+    )
+
+    effective_from = getattr(plan, "effective_from", None) if plan is not None else None
+    if not effective_from:
+        return plan_usd_per_day, None
+    try:
+        effective_date = date.fromisoformat(str(effective_from))
+    except (TypeError, ValueError):
+        return plan_usd_per_day, None
+    return plan_usd_per_day, _midnight_timestamp(effective_date, tz)
+
+
+def _value_series_impl(
+    conn: sqlite3.Connection,
+    cfg: config.Config,
+    *,
+    tz: tzinfo | None = None,
+    ledger: _LedgerIndex | None = None,
+) -> ValueSeries:
+    viewer_tz = _resolve_timezone(tz)
+    plan_usd_per_day, plan_effective_from = _plan_series_fields(cfg, viewer_tz)
+    ledger = ledger or _LedgerIndex(conn)
+    if not ledger.rows:
+        return ValueSeries(
+            days=[],
+            plan_usd_per_day=plan_usd_per_day,
+            plan_effective_from=plan_effective_from,
+        )
+
+    daily: dict[date, dict[str, Any]] = {}
+    for row, cost in zip(ledger.rows, ledger.costs, strict=False):
+        local_day = _local_datetime(float(row["ts"]), viewer_tz).date()
+        bucket = daily.setdefault(
+            local_day,
+            {"delivered_usd": 0.0, "n_requests": 0, "by_model": defaultdict(float)},
+        )
+        bucket["delivered_usd"] += float(cost)
+        bucket["n_requests"] += 1
+        bucket["by_model"][str(row["model"])] += float(cost)
+
+    first_day = min(daily)
+    last_day = max(daily)
+    days: list[DailyValue] = []
+    current_day = first_day
+    while current_day <= last_day:
+        bucket = daily.get(current_day)
+        if bucket is None:
+            delivered_usd = 0.0
+            n_requests = 0
+            by_model: dict[str, float] = {}
+        else:
+            delivered_usd = float(bucket["delivered_usd"])
+            n_requests = int(bucket["n_requests"])
+            by_model = dict(sorted(bucket["by_model"].items()))
+        days.append(
+            DailyValue(
+                day=current_day.isoformat(),
+                start_ts=_midnight_timestamp(current_day, viewer_tz),
+                delivered_usd=delivered_usd,
+                n_requests=n_requests,
+                by_model=by_model,
+            )
+        )
+        current_day += timedelta(days=1)
+    return ValueSeries(
+        days=days,
+        plan_usd_per_day=plan_usd_per_day,
+        plan_effective_from=plan_effective_from,
+    )
+
+
+def value_series(
+    conn: sqlite3.Connection,
+    cfg: config.Config,
+    *,
+    tz: tzinfo | None = None,
+) -> ValueSeries:
+    """Return contiguous local-calendar-day delivered-value buckets."""
+
+    return _value_series_impl(conn, cfg, tz=tz)
+
+
+def _bootstrap_ratio_ci(
+    dollars: Sequence[float], points: Sequence[float]
+) -> tuple[float | None, float | None]:
+    usd = np.asarray(dollars, dtype=float)
+    dp = np.asarray(points, dtype=float)
+    if not len(usd):
+        return None, None
+    rng = np.random.default_rng(_BOOTSTRAP_SEED)
+    sample_indices = rng.integers(
+        0, len(usd), size=(_BOOTSTRAP_RESAMPLES, len(usd))
+    )
+    denominators = np.sum(dp[sample_indices], axis=1)
+    valid = denominators > 0
+    if not np.any(valid):
+        return None, None
+    estimates = np.sum(usd[sample_indices], axis=1)[valid] / denominators[valid]
+    return (
+        float(np.quantile(estimates, 0.05)),
+        float(np.quantile(estimates, 0.95)),
+    )
+
+
+def _drain_bucket(
+    label: str,
+    hour: int | None,
+    increments: Sequence[tuple[float, float, float]],
+) -> DrainBucket:
+    n_increments = len(increments)
+    percent_points = float(sum(item[2] for item in increments))
+    if n_increments < _MIN_DRAIN_INCREMENTS:
+        estimate: Estimate | Insufficient = Insufficient(
+            have=n_increments,
+            need=_MIN_DRAIN_INCREMENTS,
+            reason="drain estimate needs at least 6 increments",
+        )
+    elif percent_points < _MIN_DRAIN_POINTS:
+        estimate = Insufficient(
+            have=int(percent_points),
+            need=_MIN_DRAIN_POINTS,
+            reason="drain estimate needs at least 10 percentage points",
+        )
+    else:
+        dollars = [item[1] for item in increments]
+        points = [item[2] for item in increments]
+        total_dollars = float(sum(dollars))
+        ratio = total_dollars / percent_points
+        ci_lo, ci_hi = _bootstrap_ratio_ci(dollars, points)
+        estimate = Estimate(
+            value=ratio,
+            ci_lo=ci_lo,
+            ci_hi=ci_hi,
+            n=n_increments,
+            method="pooled-ratio",
+        )
+    return DrainBucket(
+        label=label,
+        hour=hour,
+        usd_per_percent=estimate,
+        n_increments=n_increments,
+        percent_points=percent_points,
+    )
+
+
+def _drain_profile_impl(
+    conn: sqlite3.Connection,
+    *,
+    tz: tzinfo | None = None,
+    kind: str = "five_hour",
+    ledger: _LedgerIndex | None = None,
+) -> DrainProfile:
+    viewer_tz = _resolve_timezone(tz)
+    ledger = ledger or _LedgerIndex(conn)
+    by_hour: list[list[tuple[float, float, float]]] = [[] for _ in range(24)]
+    peak_increments: list[tuple[float, float, float]] = []
+    off_peak_increments: list[tuple[float, float, float]] = []
+    pacific = ZoneInfo("America/Los_Angeles")
+
+    for group in _gauge_groups(conn, kind):
+        if group.scope_model is not None:
+            continue
+        previous_ts = group.start_ts
+        previous_percent = 0.0
+        for sample in group.samples:
+            current_ts = sample.ts
+            current_percent = sample.percent
+            gap = current_ts - previous_ts
+            delta_percent = current_percent - previous_percent
+            if (
+                current_ts > previous_ts
+                and gap <= _MAX_DRAIN_GAP_SECONDS
+                and delta_percent >= 0
+            ):
+                dollars, _ = ledger.dollars_and_count(
+                    previous_ts,
+                    current_ts,
+                    start_inclusive=False,
+                    end_inclusive=True,
+                )
+                midpoint = (previous_ts + current_ts) / 2.0
+                increment = (midpoint, dollars, delta_percent)
+                hour = _local_datetime(midpoint, viewer_tz).hour
+                by_hour[hour].append(increment)
+                pacific_time = _local_datetime(midpoint, pacific)
+                if pacific_time.weekday() < 5 and 5 <= pacific_time.hour < 11:
+                    peak_increments.append(increment)
+                else:
+                    off_peak_increments.append(increment)
+            previous_ts = current_ts
+            previous_percent = current_percent
+
+    buckets = [
+        _drain_bucket(f"{hour:02d}:00", hour, increments)
+        for hour, increments in enumerate(by_hour)
+    ]
+    return DrainProfile(
+        kind=kind,
+        by_hour=buckets,
+        peak=_drain_bucket("peak", None, peak_increments),
+        off_peak=_drain_bucket("off_peak", None, off_peak_increments),
+        peak_definition="weekdays 05:00-11:00 America/Los_Angeles",
+        tz_name=_tz_name(viewer_tz),
+    )
+
+
+def drain_profile(
+    conn: sqlite3.Connection,
+    *,
+    tz: tzinfo | None = None,
+    kind: str = "five_hour",
+) -> DrainProfile:
+    """Measure dollars per gauge point by hour and peak status.
+
+    Known bias: usage on other surfaces (chat, Cowork) raises the gauge without
+    ledger dollars, biasing $/% low; surface shares are reported separately.
+    """
+
+    return _drain_profile_impl(conn, tz=tz, kind=kind)
+
+
+def _spend_grid_impl(
+    conn: sqlite3.Connection,
+    *,
+    tz: tzinfo | None = None,
+    ledger: _LedgerIndex | None = None,
+) -> SpendGrid:
+    viewer_tz = _resolve_timezone(tz)
+    ledger = ledger or _LedgerIndex(conn)
+    usd = [[0.0 for _ in range(24)] for _ in range(7)]
+    n_requests = [[0 for _ in range(24)] for _ in range(7)]
+    for row, cost in zip(ledger.rows, ledger.costs, strict=False):
+        local = _local_datetime(float(row["ts"]), viewer_tz)
+        usd[local.weekday()][local.hour] += float(cost)
+        n_requests[local.weekday()][local.hour] += 1
+    if ledger.rows:
+        start_ts = float(ledger.timestamps[0])
+        end_ts = float(ledger.timestamps[-1])
+    else:
+        start_ts = end_ts = None
+    return SpendGrid(
+        usd=usd,
+        n_requests=n_requests,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        tz_name=_tz_name(viewer_tz),
+    )
+
+
+def spend_grid(
+    conn: sqlite3.Connection,
+    *,
+    tz: tzinfo | None = None,
+) -> SpendGrid:
+    """Return whole-ledger list-price spend by local weekday and hour."""
+
+    return _spend_grid_impl(conn, tz=tz)
+
+
 def _empty_value_report(start_ts: float, end_ts: float, cfg: config.Config) -> ValueReport:
     plan = getattr(cfg, "plan", None)
     plan_cost_usd = plan.amount_usd() if plan is not None else None
@@ -1304,6 +2032,10 @@ def build_dashboard(conn: sqlite3.Connection, cfg: config.Config) -> Dashboard:
 
     generated_at = time.time()
     try:
+        ledger: _LedgerIndex | None = _LedgerIndex(conn)
+    except Exception:
+        ledger = None
+    try:
         ledger_bounds = conn.execute(
             "SELECT MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM requests"
         ).fetchone()
@@ -1313,9 +2045,13 @@ def build_dashboard(conn: sqlite3.Connection, cfg: config.Config) -> Dashboard:
         ledger_start = ledger_end = None
 
     try:
-        now = usage_now(conn)
+        now = usage_now(conn, _ledger=ledger)
     except Exception:
         now = []
+    try:
+        pace = window_pace(conn)
+    except Exception:
+        pace = []
     try:
         surfaces = surface_shares(conn)
     except Exception:
@@ -1333,14 +2069,21 @@ def build_dashboard(conn: sqlite3.Connection, cfg: config.Config) -> Dashboard:
     capacities: dict[str, Estimate | Insufficient] = {}
     for kind in sorted(kinds):
         try:
-            capacities[kind] = estimate_capacity(conn, kind)
+            capacities[kind] = estimate_capacity(conn, kind, _ledger=ledger)
         except Exception:
             capacities[kind] = _empty_capacity()
+
+    windows: dict[str, list[WindowStat]] = {}
+    for kind in sorted(kinds):
+        try:
+            windows[kind] = _build_windows(conn, kind, ledger=ledger)
+        except Exception:
+            pass
 
     fit: WeightFit | None
     try:
         fit_kind = "five_hour" if "five_hour" in kinds else "seven_day"
-        fit = fit_weights(conn, fit_kind)
+        fit = fit_weights(conn, fit_kind, _ledger=ledger)
     except Exception:
         fit = WeightFit()
 
@@ -1358,16 +2101,31 @@ def build_dashboard(conn: sqlite3.Connection, cfg: config.Config) -> Dashboard:
         period_start = ledger_start
         period_end = ledger_end if ledger_end is not None else generated_at
     try:
-        value = value_report(conn, period_start, period_end, cfg)
+        value = value_report(
+            conn, period_start, period_end, cfg, _ledger=ledger
+        )
     except Exception:
         value = _empty_value_report(period_start, period_end, cfg)
+
+    try:
+        series = _value_series_impl(conn, cfg, ledger=ledger)
+    except Exception:
+        series = None
+    try:
+        drain = _drain_profile_impl(conn, ledger=ledger)
+    except Exception:
+        drain = None
+    try:
+        grid = _spend_grid_impl(conn, ledger=ledger)
+    except Exception:
+        grid = None
 
     drift: list[DriftPoint] = []
     drift_status: Insufficient | None = None
     drift_kinds = sorted(kinds)
     for kind in drift_kinds:
         try:
-            points, status = detect_drift(conn, kind)
+            points, status = detect_drift(conn, kind, _ledger=ledger)
         except Exception:
             points, status = [], Insufficient(
                 have=0,
@@ -1401,4 +2159,9 @@ def build_dashboard(conn: sqlite3.Connection, cfg: config.Config) -> Dashboard:
         health=health,
         ledger_start=ledger_start,
         ledger_end=ledger_end,
+        value_series=series,
+        windows=windows,
+        drain=drain,
+        spend_grid=grid,
+        pace=pace,
     )

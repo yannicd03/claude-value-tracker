@@ -9,7 +9,11 @@ Source: bundled `claude-api` skill price table, cached 2026-06-24.
 Cache multipliers (same source, `shared/prompt-caching.md`):
     5-minute cache write : 1.25x input
     1-hour  cache write  : 2.00x input
-    cache read           : 0.10x input  (0.025x on Fable 5.1)
+    cache read           : 0.10x input  (0.025x on Fable 5.1, 0.05x on Opus 5.5)
+
+Opus 5.5 was added from the same skill's `shared/models.md` (bundle 2.1.280,
+2026-09-23): $4 / $20 per MTok, cache reads $0.20. No distinct cache-write
+multiplier is stated there, so the standard 1.25x / 2.00x apply.
 
 OPEN QUESTION (SPEC.md 3.1): whether >200K-token requests on 1M-context models
 carry a long-context premium. This machine runs `claude-opus-5[1m]`. Until it is
@@ -64,6 +68,7 @@ class Price:
 PRICES: dict[str, Price] = {
     "claude-fable-5-1": Price.from_base(10.00, 50.00, cache_read_multiplier=0.025),
     "claude-fable-5": Price.from_base(10.00, 50.00, cache_read_multiplier=0.025),
+    "claude-opus-5-5": Price.from_base(4.00, 20.00, cache_read_multiplier=0.05),
     "claude-opus-5": Price.from_base(5.00, 25.00),
     "claude-opus-4-8": Price.from_base(5.00, 25.00),
     "claude-opus-4-7": Price.from_base(5.00, 25.00),

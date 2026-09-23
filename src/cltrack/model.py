@@ -96,6 +96,110 @@ class WindowStat:
     c_hat: float | None = None      # implied capacity for this window alone
     contaminated: bool = False
     n_requests: int = 0
+    #: True when `p_end` is a hard 100% recovered from a rejection event in a
+    #: transcript rather than read from the usage endpoint. These are the only
+    #: capacity points that predate the sampler.
+    from_rejection: bool = False
+
+
+@dataclass(frozen=True)
+class PacePoint:
+    """One gauge reading in the live window, against an even burn."""
+
+    ts: float
+    percent: float                  # gauge reading, 0-100
+    elapsed_pct: float              # share of the window elapsed at `ts`, 0-100
+
+    @property
+    def deviation(self) -> float:
+        """Percentage points ahead (+) or behind (-) an even pace to reset."""
+        return self.percent - self.elapsed_pct
+
+
+@dataclass(frozen=True)
+class WindowPace:
+    """The live window's burn so far - the "usage rate" card.
+
+    Positive deviation means the limit will run out before it resets if the
+    current pace holds; negative means there is room to spare.
+    """
+
+    kind: str
+    scope_model: str | None
+    start_ts: float
+    resets_at: float
+    points: list[PacePoint] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class DailyValue:
+    """Delivered list-price value for one local calendar day."""
+
+    day: str                        # YYYY-MM-DD in the viewer's local time
+    start_ts: float                 # local midnight, epoch seconds
+    delivered_usd: float
+    n_requests: int
+    by_model: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ValueSeries:
+    """Delivered value over time - the "is it worth it" chart.
+
+    `days` is contiguous and zero-filled from the first to the last ledger day,
+    so a day without requests is a real $0, not a gap.
+    """
+
+    days: list[DailyValue] = field(default_factory=list)
+    #: Plan cost prorated per day in USD (monthly amount x 12 / 365.25). None
+    #: when the plan cost or its FX rate is unknown - never a guessed rate.
+    plan_usd_per_day: float | None = None
+    #: Days before this timestamp accrue no plan cost (config `effective_from`).
+    plan_effective_from: float | None = None
+
+
+@dataclass(frozen=True)
+class DrainBucket:
+    """How many list-price dollars one gauge percentage point cost in a bucket.
+
+    Built from consecutive gauge samples inside one window: each pair gives a
+    gauge increment and the ledger dollars spent between them. Pooled as a
+    ratio (sum of dollars / sum of points) because the gauge reports whole
+    percents, so a single one-point increment is dominated by rounding.
+    """
+
+    label: str
+    usd_per_percent: Maybe
+    n_increments: int = 0
+    percent_points: float = 0.0
+    hour: int | None = None          # local hour of day, for hourly buckets
+
+
+@dataclass(frozen=True)
+class DrainProfile:
+    """Does the limit drain faster at some times of day? (five-hour gauge)
+
+    A lower `usd_per_percent` means each percent of the limit bought less
+    inference - the limit is tighter at that time.
+    """
+
+    kind: str
+    by_hour: list[DrainBucket] = field(default_factory=list)   # 24, local hours
+    peak: DrainBucket | None = None
+    off_peak: DrainBucket | None = None
+    peak_definition: str = ""
+    tz_name: str = ""
+
+
+@dataclass(frozen=True)
+class SpendGrid:
+    """List-price spend by local weekday x hour of day - when you actually work."""
+
+    usd: list[list[float]] = field(default_factory=list)       # [weekday 0=Mon][hour]
+    n_requests: list[list[int]] = field(default_factory=list)
+    start_ts: float | None = None
+    end_ts: float | None = None
+    tz_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -192,3 +296,10 @@ class Dashboard:
     health: SamplerHealth | None = None
     ledger_start: float | None = None
     ledger_end: float | None = None
+    value_series: ValueSeries | None = None
+    #: Completed windows per kind, oldest first - the "are limits moving" series.
+    windows: dict[str, list[WindowStat]] = field(default_factory=dict)
+    drain: DrainProfile | None = None
+    spend_grid: SpendGrid | None = None
+    #: One entry per live window (five_hour, seven_day, weekly_scoped...).
+    pace: list[WindowPace] = field(default_factory=list)

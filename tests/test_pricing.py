@@ -26,7 +26,8 @@ def test_every_model_on_this_machine_is_priced():
     for model in (
         "claude-opus-5", "claude-opus-5[1m]", "claude-opus-4-8", "claude-opus-4-7",
         "claude-opus-4-6", "claude-sonnet-5", "claude-sonnet-4-6",
-        "claude-haiku-4-5-20251001", "claude-fable-5-1",
+        "claude-haiku-4-5-20251001", "claude-fable-5-1", "claude-opus-5-5",
+        "claude-opus-5-5[1m]",
     ):
         assert pricing.price_for(model).input > 0
 
@@ -47,6 +48,12 @@ def test_fable_has_the_cheaper_cache_read_rate():
     p = pricing.price_for("claude-fable-5-1")
     assert p.cache_read == pytest.approx(p.input * 0.025)
     assert p.cache_read == pytest.approx(0.25)
+
+
+def test_opus_5_5_list_price_and_cache_read_rate():
+    p = pricing.price_for("claude-opus-5-5[1m]")
+    assert (p.input, p.output) == (4.00, 20.00)
+    assert p.cache_read == pytest.approx(0.20)
 
 
 def test_weighted_cost_matches_hand_computation():
