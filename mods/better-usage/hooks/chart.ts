@@ -1,4 +1,4 @@
-import type { ForecastWindow, Ghost } from '../types'
+import type { ForecastWindow, Ghost, SizeHistory } from '../types'
 
 // Colors as 0x00RRGGBB, picked to read on both dark and light terminals.
 export const COLORS = {
@@ -396,9 +396,14 @@ export type Summary = {
 export function budget(w: ForecastWindow): string {
   const c = w.capacity
   if (!c) return ''
-  if ('insufficient' in c) return `$ size: insufficient data (n=${c.insufficient.have}, need >= ${c.insufficient.need})`
+  if ('insufficient' in c) {
+    const e = w.capacity_early
+    if (!e) return `$ size: insufficient data (n=${c.insufficient.have}, need >= ${c.insufficient.need})`
+    const ci = e.ci_lo !== null && e.ci_hi !== null ? `, ${Math.round(e.ci_lo)}–${Math.round(e.ci_hi)}` : ''
+    return `100% ≈ $${Math.round(e.value)} early estimate (${e.n} of ${e.need} windows${e.includes_live ? ' incl. this one' : ''}${ci})`
+  }
   const ci = c.ci_lo !== null && c.ci_hi !== null ? `, ${Math.round(c.ci_lo)}–${Math.round(c.ci_hi)}` : ''
-  return `100% ≈ $${Math.round(c.value)} at API list prices (n=${c.n}${ci})`
+  return `100% ≈ $${Math.round(c.value)} at API list prices (all ${c.n} windows${ci})`
 }
 
 /** The words above one chart. */
@@ -432,4 +437,161 @@ export function summarize(w: ForecastWindow, now: number, utcOffset: number): Su
     range: Math.round(lo) === Math.round(hi) ? '' : `(${pct(lo)}–${pct(hi)})`,
     pace,
   }
+}
+
+// ---- the window's size over time ------------------------------------------
+
+/** A round axis top a little above `v`: 1, 2 or 5 times a power of ten. */
+export function niceMax(v: number): number {
+  if (!(v > 0)) return 1
+  const p = 10 ** Math.floor(Math.log10(v))
+  for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p
+  return 10 * p
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+export function dayLabel(ts: number, utcOffset: number): string {
+  const d = new Date((ts + utcOffset) * 1000)
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`
+}
+
+/** Local midnights between `from` and `to`, thinned to at most `max`, labelled `14 Oct`. */
+export function dayTicks(from: number, to: number, utcOffset: number, max: number): { ts: number; label: string }[] {
+  const days = (to - from) / 86_400
+  const step = [1, 2, 3, 7, 14, 28].find(d => days / d <= Math.max(1, max)) ?? 28
+  const out: { ts: number; label: string }[] = []
+  let local = Math.ceil((from + utcOffset) / 86_400) * 86_400
+  for (; local - utcOffset <= to; local += 86_400) {
+    const index = Math.round(local / 86_400)
+    if (index % step !== 0) continue
+    out.push({ ts: local - utcOffset, label: dayLabel(local - utcOffset, utcOffset) })
+  }
+  return out
+}
+
+function historyFrame(h: SizeHistory, now: number) {
+  const from = h.windows.length ? Math.min(...h.windows.map(w => w.end_ts)) : now - 86_400
+  const to = Math.max(now, ...h.windows.map(w => w.end_ts))
+  const span = Math.max(3_600, to - from)
+  const tops = [...h.windows.map(w => w.c_hat), ...h.rolling.map(r => r.ci_hi ?? r.value)]
+  return { from: from - span * 0.02, to, top: niceMax(Math.max(1, ...tops) * 1.05) }
+}
+
+/** Each window's implied size as a dot, the rolling estimate as a line in its CI band. */
+export function plotHistory(h: SizeHistory, o: { columns: number; rows: number; now: number; utcOffset: number }): Canvas {
+  const columns = clamp(Math.floor(o.columns), GUTTER + 10, 512)
+  const rows = clamp(Math.floor(o.rows), 4, 256)
+  const canvas = new Canvas(columns, rows)
+  const left = GUTTER * 2
+  const pw = (columns - GUTTER) * 2
+  const ph = (rows - 1) * 4
+  const { from, to, top } = historyFrame(h, o.now)
+  const X = (ts: number) => left + ((ts - from) / (to - from)) * (pw - 1)
+  const Y = (usd: number) => (ph - 1) * (1 - clamp(usd, 0, top) / top)
+  const right = left + pw - 1
+
+  for (let x = left; x <= right; x += 4) canvas.dot('grid', x, Y(top / 2))
+  const marks = dayTicks(from, to, o.utcOffset, Math.floor((columns - GUTTER) / 8))
+  for (const tick of marks) for (let y = 0; y < ph; y += 4) canvas.dot('grid', X(tick.ts), y)
+
+  // The rolling estimate's CI as a band, then the estimate itself: dashed while early.
+  const r = h.rolling
+  for (let i = 1; i < r.length; i++) {
+    const a = r[i - 1]!
+    const b = r[i]!
+    for (let x = Math.ceil(X(a.ts)); x <= X(b.ts); x++) {
+      const f = X(b.ts) === X(a.ts) ? 1 : (x - X(a.ts)) / (X(b.ts) - X(a.ts))
+      const hi = (a.ci_hi ?? a.value) + f * ((b.ci_hi ?? b.value) - (a.ci_hi ?? a.value))
+      const lo = (a.ci_lo ?? a.value) + f * ((b.ci_lo ?? b.value) - (a.ci_lo ?? a.value))
+      for (let y = Math.ceil(Y(hi)); y <= Y(lo); y++) if ((x + y) % 2 === 0) canvas.dot('band', x, y)
+    }
+    canvas.line('proj', X(a.ts), Y(a.value), X(b.ts), Y(b.value), b.is_early ? 2 : 0)
+  }
+  if (r.length === 1) canvas.dot('proj', X(r[0]!.ts), Y(r[0]!.value))
+
+  // Window dots: 2x2 pixels; the live one in the projection color.
+  for (const w of h.windows) {
+    const layer = w.is_live ? 'cap' : 'used'
+    const x = X(w.end_ts)
+    const y = Y(w.c_hat)
+    canvas.dot(layer, x, y)
+    canvas.dot(layer, x + 1, y)
+    canvas.dot(layer, x, y + 1)
+    canvas.dot(layer, x + 1, y + 1)
+  }
+
+  const money = (v: number) => (v >= 1000 ? `$${(v / 1000).toFixed(1)}k` : `$${Math.round(v)}`).padStart(4)
+  canvas.text(0, 0, money(top))
+  canvas.text(0, Math.floor(Y(top / 2) / 4), money(top / 2))
+  canvas.text(0, rows - 2, '  $0')
+  let free = GUTTER
+  for (const tick of marks) {
+    const c = clamp(Math.round(X(tick.ts) / 2) - Math.floor(tick.label.length / 2), GUTTER, columns - tick.label.length)
+    if (c < free) continue
+    canvas.text(c, rows - 1, tick.label)
+    free = c + tick.label.length + 1
+  }
+  return canvas
+}
+
+/** The same as SVG. */
+export function svgHistory(h: SizeHistory, o: { width: number; height: number; now: number; utcOffset: number }): string {
+  const L = 44
+  const B = 20
+  const T0 = 8
+  const R = 8
+  const pw = o.width - L - R
+  const ph = o.height - T0 - B
+  const { from, to, top } = historyFrame(h, o.now)
+  const X = (ts: number) => L + ((ts - from) / (to - from)) * pw
+  const Y = (usd: number) => T0 + ph * (1 - clamp(usd, 0, top) / top)
+  const f = (n: number) => n.toFixed(1)
+  const parts: string[] = []
+  const label = (x: number, y: number, s: string, anchor = 'start') =>
+    parts.push(`<text x="${f(x)}" y="${f(y)}" fill="${hex(COLORS.label)}" font-size="11" font-family="ui-monospace,monospace" text-anchor="${anchor}">${s}</text>`)
+  for (const v of [0, top / 2, top]) {
+    label(L - 6, Y(v) + 4, `$${Math.round(v)}`, 'end')
+    parts.push(`<line x1="${L}" x2="${L + pw}" y1="${f(Y(v))}" y2="${f(Y(v))}" stroke="${hex(COLORS.grid)}" stroke-opacity="0.4"/>`)
+  }
+  for (const tick of dayTicks(from, to, o.utcOffset, Math.floor(pw / 60))) {
+    parts.push(`<line x1="${f(X(tick.ts))}" x2="${f(X(tick.ts))}" y1="${T0}" y2="${T0 + ph}" stroke="${hex(COLORS.grid)}" stroke-opacity="0.3"/>`)
+    label(X(tick.ts), o.height - 5, tick.label, 'middle')
+  }
+  const r = h.rolling
+  if (r.length > 1) {
+    const hi = r.map(p => `${f(X(p.ts))},${f(Y(p.ci_hi ?? p.value))}`)
+    const lo = [...r].reverse().map(p => `${f(X(p.ts))},${f(Y(p.ci_lo ?? p.value))}`)
+    parts.push(`<polygon points="${[...hi, ...lo].join(' ')}" fill="${hex(COLORS.proj)}" fill-opacity="0.15"/>`)
+    for (let i = 1; i < r.length; i++) {
+      const a = r[i - 1]!
+      const b = r[i]!
+      const dash = b.is_early ? ' stroke-dasharray="5 4"' : ''
+      parts.push(`<line x1="${f(X(a.ts))}" y1="${f(Y(a.value))}" x2="${f(X(b.ts))}" y2="${f(Y(b.value))}" stroke="${hex(COLORS.proj)}" stroke-width="2"${dash}/>`)
+    }
+  }
+  for (const w of h.windows) {
+    const color = w.is_live ? COLORS.cap : COLORS.used
+    const opacity = w.contaminated ? 0.45 : 0.9
+    parts.push(`<circle cx="${f(X(w.end_ts))}" cy="${f(Y(w.c_hat))}" r="3" fill="${hex(color)}" fill-opacity="${opacity}"/>`)
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${o.width} ${o.height}" width="${o.width}" height="${o.height}">${parts.join('')}</svg>`
+}
+
+/** The words above a size chart: where the estimate stands and how far it moved. */
+export function summarizeHistory(h: SizeHistory, utcOffset: number): { headline: string; detail: string } {
+  const r = h.rolling
+  const sizes = h.windows.map(w => w.c_hat)
+  const spread = sizes.length ? `windows ranged $${Math.round(Math.min(...sizes))}–$${Math.round(Math.max(...sizes))}` : 'no window yet'
+  if (r.length === 0) {
+    return { headline: `${h.label} size: insufficient data (${h.windows.length} usable windows, need >= 3)`, detail: spread }
+  }
+  const last = r[r.length - 1]!
+  const ci = last.ci_lo !== null && last.ci_hi !== null ? ` (${Math.round(last.ci_lo)}–${Math.round(last.ci_hi)})` : ''
+  const early = last.is_early ? `, early: ${last.n} of 12 windows` : `, last ${last.n} windows`
+  // Movement is measured from the first full estimate: an early one is too noisy to be a baseline.
+  const first = r.find(p => !p.is_early) ?? r[0]!
+  const moved = first.value > 0 ? ((last.value - first.value) / first.value) * 100 : 0
+  const since = first !== last ? ` · ${moved >= 0 ? '+' : ''}${Math.round(moved)}% since ${dayLabel(first.ts, utcOffset)}` : ''
+  return { headline: `${h.label}: 100% ≈ $${Math.round(last.value)}${ci}${early}`, detail: `${spread}${since}` }
 }

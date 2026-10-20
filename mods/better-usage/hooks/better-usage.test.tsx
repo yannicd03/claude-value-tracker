@@ -1,8 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import type { Forecast, ForecastWindow } from '../types'
-import { Canvas, base64, budget, plotWindow, summarize, svgWindow, ticks, typicalPath } from './chart'
-import { expandHome, shownWindows, viewFromArgs } from './register'
+import type { Forecast, ForecastWindow, SizeHistory } from '../types'
+import { Canvas, base64, budget, dayTicks, niceMax, plotHistory, plotWindow, summarize, summarizeHistory, svgHistory, svgWindow, ticks, typicalPath } from './chart'
+import { expandHome, shownHistories, shownWindows, viewFromArgs } from './register'
 
 const HOUR = 3_600
 const START = 1_760_000_400 // a whole hour in UTC
@@ -45,6 +45,27 @@ function window(over: Partial<ForecastWindow> = {}): ForecastWindow {
   }
 }
 
+const DAY = 86_400
+
+function history(over: Partial<SizeHistory> = {}): SizeHistory {
+  const windows = [0, 1, 2, 3, 4].map(i => ({
+    start_ts: START - (5 - i) * 7 * DAY,
+    end_ts: START - (4 - i) * 7 * DAY,
+    c_hat: 200 + i * 10,
+    p_end: 60,
+    is_live: i === 4,
+    contaminated: false,
+    from_rejection: false,
+  }))
+  return {
+    label: 'Weekly',
+    method: 'upper-envelope-q85',
+    windows,
+    rolling: windows.slice(2).map((w, i) => ({ ts: w.end_ts, value: 210 + i * 10, ci_lo: 190 + i * 10, ci_hi: 240 + i * 10, n: i + 3, is_early: true })),
+    ...over,
+  }
+}
+
 const FORECAST: Forecast = {
   generated_at: START + 2 * HOUR,
   utc_offset_seconds: 7_200,
@@ -55,6 +76,7 @@ const FORECAST: Forecast = {
   ],
   sampler: { last_success: START, is_healthy: true, consecutive_failures: 0 },
   latest_sample_ts: START + 2 * HOUR,
+  capacity_history: { five_hour: null, seven_day: history() },
 }
 
 test('braille dots land in the right bits and the highest layer wins a cell', () => {
@@ -119,17 +141,39 @@ test('the SVG carries the cap marker and stays within the element limit', () => 
 test('the window size in dollars is stated, or said to be insufficient, never invented', () => {
   expect(budget(window())).toBe('')
   expect(budget(window({ capacity: { value: 174.7, ci_lo: 152.1, ci_hi: 194.9, n: 33, method: 'q85' } }))).toBe(
-    '100% ≈ $175 at API list prices (n=33, 152–195)',
+    '100% ≈ $175 at API list prices (all 33 windows, 152–195)',
   )
   expect(budget(window({ capacity: { insufficient: { have: 4, need: 12, reason: 'x' } } }))).toBe(
     '$ size: insufficient data (n=4, need >= 12)',
   )
 })
 
+test('an early estimate stands in for an insufficient one, saying how early it is', () => {
+  const w = window({
+    capacity: { insufficient: { have: 4, need: 12, reason: 'x' } },
+    capacity_early: { value: 241.4, ci_lo: 180, ci_hi: 300, n: 5, need: 12, method: 'q85 (early)', includes_live: true },
+  })
+  expect(budget(w)).toBe('100% ≈ $241 early estimate (5 of 12 windows incl. this one, 180–300)')
+})
+
+test('the size history draws, says where the estimate stands and how far it moved', () => {
+  const h = history()
+  const c = plotHistory(h, { columns: 60, rows: 10, now: START, utcOffset: 0 })
+  expect([c.columns, c.rows]).toEqual([60, 10])
+  const s = summarizeHistory(h, 0)
+  expect(s.headline).toBe('Weekly: 100% ≈ $230 (210–260), early: 5 of 12 windows')
+  expect(s.detail).toMatch(/^windows ranged \$200–\$240 · \+10% since \d+ \w{3}$/)
+  expect(summarizeHistory(history({ rolling: [] }), 0).headline).toBe('Weekly size: insufficient data (5 usable windows, need >= 3)')
+  expect(svgHistory(h, { width: 640, height: 200, now: START, utcOffset: 0 })).toContain('stroke-dasharray')
+  expect([niceMax(173), niceMax(0), niceMax(1200)]).toEqual([200, 1, 1200])
+  expect(dayTicks(START, START + 30 * DAY, 0, 6).length).toBeLessThanOrEqual(6)
+})
+
 test('views and arguments', () => {
   expect(shownWindows(FORECAST, 'both').map(w => w.label)).toEqual(['5-hour', 'Weekly'])
   expect(shownWindows(FORECAST, 'seven_day').map(w => w.label)).toEqual(['Weekly'])
-  expect([viewFromArgs('week'), viewFromArgs(' 5h '), viewFromArgs(''), viewFromArgs('x')]).toEqual(['seven_day', 'five_hour', null, null])
+  expect([viewFromArgs('week'), viewFromArgs(' 5h '), viewFromArgs(''), viewFromArgs('x'), viewFromArgs('budget')]).toEqual(['seven_day', 'five_hour', null, null, 'budget'])
+  expect(shownHistories(FORECAST).map(h => h.label)).toEqual(['Weekly'])
   expect(expandHome('~/code/t', '/home/u')).toBe('/home/u/code/t')
 })
 
@@ -153,7 +197,7 @@ test('/better-usage opens the pane and draws the charts from cltrack forecast', 
   const props = { title: 'Usage forecast', isFocused: false, bodyColumns: 70, placement: 'dock', scroll: { bodyRows: 40 } }
   const terminal = await $.ui.mount({ plugin: 'better-usage', surface: 'terminal', component: 'Pane', requestId: 'better-usage', props } as never)
   await terminal.press({ key: 'refresh' })
-  expect(runs.some(r => r.includes('forecast') && r.includes('--capacity') && r.includes('/home/u/code/claude-value-tracker'))).toBe(true)
+  expect(runs.some(r => r.includes('forecast') && r.includes('--capacity') && r.includes('--ingest') && r.includes('/home/u/code/claude-value-tracker'))).toBe(true)
   expect(runs.some(r => r.includes('sample'))).toBe(true)
   expect(await terminal.find({ type: 'Raster' } as never)).toBeDefined()
   expect(await terminal.find({ text: /cap hit ≈/ })).toBeDefined()
@@ -163,5 +207,19 @@ test('/better-usage opens the pane and draws the charts from cltrack forecast', 
   expect(await desktop.find({ type: 'Svg' } as never)).toBeDefined()
   await desktop.press({ key: 'view' })
   expect(await desktop.find({ text: 'v: 5h' })).toBeDefined()
+  await desktop.press({ key: 'view' })
+  await desktop.press({ key: 'view' })
+  expect(await desktop.find({ text: 'v: $ size over time' })).toBeDefined()
+  expect(await desktop.find({ text: /^Weekly: 100% ≈ \$230/ })).toBeDefined()
   await desktop.unmount()
+})
+
+test('movement is measured from the first full estimate once there is one', () => {
+  const h = history()
+  h.rolling = [
+    { ts: START, value: 100, ci_lo: null, ci_hi: null, n: 3, is_early: true },
+    { ts: START + DAY, value: 200, ci_lo: null, ci_hi: null, n: 12, is_early: false },
+    { ts: START + 2 * DAY, value: 150, ci_lo: null, ci_hi: null, n: 12, is_early: false },
+  ]
+  expect(summarizeHistory(h, 0).detail).toMatch(/-25% since/)
 })

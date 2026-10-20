@@ -1,7 +1,8 @@
 """Live-window utilization forecast: observed trajectory plus projection.
 
 The forecast is read-only and never ingests transcripts, so it stays cheap
-enough to be called on every refresh of a status widget.  Rates are in
+enough to be called on every refresh of a status widget (``cltrack forecast
+--ingest`` runs the incremental scan first).  Rates are in
 percentage points per hour; the projection is a lo/mid/hi band spanned by the
 whole-window average rate and a trailing least-squares slope, so a burst at
 the end of a window widens the band instead of being averaged away.
@@ -9,14 +10,17 @@ the end of a window widens the band instead of being averaged away.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Sequence
 
+import numpy as np
+
 from . import analysis, config
-from .model import Estimate, Insufficient
+from .model import Estimate, Insufficient, WindowStat
 
 
 #: Trailing span for the recent-rate fit and the minimum sample span inside it.
@@ -28,6 +32,15 @@ _MIN_AVG_SPAN_SECONDS = 60.0
 _TIGHT_PERCENT = 90.0
 
 _BASE_LABELS = {"five_hour": "5-hour", "seven_day": "Weekly", "weekly_scoped": "Weekly"}
+
+#: Pool-wide kinds that get a capacity history, and the bounds on it.
+_HISTORY_KINDS = ("five_hour", "seven_day")
+_MIN_P_END = 20.0
+_MIN_ROLLING_WINDOWS = 3
+#: The live window's ledger dollars are only trusted when the newest request
+#: is at most this much older than the newest gauge sample; a stale ledger
+#: would bias the live c_hat low.
+_LEDGER_FRESH_SECONDS = 900.0
 
 
 @dataclass
@@ -68,6 +81,7 @@ class ForecastWindow:
     verdict: str | None
     ghosts: list[Ghost] = field(default_factory=list)
     capacity: dict[str, Any] | None = None
+    capacity_early: dict[str, Any] | None = None
 
 
 @dataclass
@@ -77,6 +91,7 @@ class Forecast:
     windows: list[ForecastWindow] = field(default_factory=list)
     sampler: dict[str, Any] | None = None
     latest_sample_ts: float | None = None
+    capacity_history: dict[str, dict[str, Any] | None] | None = None
 
 
 def _label(kind: str, scope_model: str | None) -> str:
@@ -184,6 +199,208 @@ def _ghosts(
             )
         )
     return result
+
+
+@dataclass
+class _HistoryWindow:
+    """One window feeding the capacity history, completed or live."""
+
+    start_ts: float
+    end_ts: float
+    c_hat: float
+    p_end: float
+    is_live: bool
+    contaminated: bool
+    from_rejection: bool
+    w_usd: float
+    share: float | None
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "start_ts": self.start_ts,
+            "end_ts": self.end_ts,
+            "c_hat": self.c_hat,
+            "p_end": self.p_end,
+            "is_live": self.is_live,
+            "contaminated": self.contaminated,
+            "from_rejection": self.from_rejection,
+        }
+
+
+def _completed_history_windows(
+    conn: sqlite3.Connection, kind: str, ledger: Any, now: float
+) -> list[_HistoryWindow]:
+    """Pool-wide completed windows with the same filter as estimate_capacity."""
+
+    result: list[_HistoryWindow] = []
+    for window in analysis._build_windows(conn, kind, ledger=ledger):
+        if window.scope_model is not None or window.end_ts > now:
+            continue
+        if window.p_end < _MIN_P_END or not math.isfinite(window.w_usd):
+            continue
+        c_hat = window.c_hat
+        if c_hat is None or not math.isfinite(c_hat) or c_hat < 0:
+            continue
+        result.append(
+            _HistoryWindow(
+                start_ts=float(window.start_ts),
+                end_ts=float(window.end_ts),
+                c_hat=float(c_hat),
+                p_end=float(window.p_end),
+                is_live=False,
+                contaminated=bool(window.contaminated),
+                from_rejection=bool(window.from_rejection),
+                w_usd=float(window.w_usd),
+                share=window.claude_code_share,
+            )
+        )
+    return result
+
+
+def _live_history_window(
+    window: ForecastWindow,
+    ledger: Any,
+    records: Sequence[Any],
+    newest_request_ts: float | None,
+) -> _HistoryWindow | None:
+    """The live window as a provisional capacity point, when trustworthy."""
+
+    if window.last_pct < _MIN_P_END:
+        return None
+    if newest_request_ts is None or newest_request_ts < window.last_ts - _LEDGER_FRESH_SECONDS:
+        return None
+    cost, n_requests = ledger.dollars_and_count(
+        window.start_ts, window.last_ts, None, end_inclusive=True
+    )
+    if not math.isfinite(cost):
+        return None
+    # Breakdown records are keyed by the window's reset, as for completed
+    # windows in analysis._windows_with_breakdowns.
+    stat = WindowStat(
+        kind=window.kind,
+        scope_model=None,
+        start_ts=window.start_ts,
+        end_ts=window.resets_at,
+        w_usd=cost,
+        p_end=window.last_pct,
+        n_requests=n_requests,
+    )
+    share = analysis._share_for_window(records, stat) if records else None
+    p_fraction = window.last_pct / 100.0
+    c_hat = cost / p_fraction
+    if share is not None and share > 0:
+        c_hat = cost / (p_fraction * share)
+    if not math.isfinite(c_hat) or c_hat < 0:
+        return None
+    return _HistoryWindow(
+        start_ts=window.start_ts,
+        end_ts=window.last_ts,
+        c_hat=float(c_hat),
+        p_end=window.last_pct,
+        is_live=True,
+        contaminated=share is not None and share < 1.0 - 1e-9,
+        from_rejection=False,
+        w_usd=float(cost),
+        share=share,
+    )
+
+
+def _trailing_values(trail: Sequence[_HistoryWindow]) -> tuple[list[float], str, str]:
+    """Values, bootstrap statistic and method, decided as estimate_capacity does."""
+
+    adjusted = all(item.share is not None and item.share > 0 for item in trail)
+    if adjusted:
+        values = [item.w_usd / (item.p_end / 100.0) / float(item.share) for item in trail]
+        statistic, method = "median", "breakdown-adjusted-median"
+    else:
+        values = [item.w_usd / (item.p_end / 100.0) for item in trail]
+        statistic, method = "q85", "upper-envelope-q85"
+    values = [value for value in values if math.isfinite(value) and value >= 0]
+    return values, statistic, method
+
+
+def _capacity_history(
+    kind: str, entries: Sequence[_HistoryWindow]
+) -> dict[str, Any] | None:
+    if not entries:
+        return None
+    rolling: list[dict[str, Any]] = []
+    method = ""
+    for index, entry in enumerate(entries):
+        trail = entries[max(0, index + 1 - analysis._MIN_WINDOWS) : index + 1]
+        values, statistic, method = _trailing_values(trail)
+        n = len(values)
+        if n < _MIN_ROLLING_WINDOWS:
+            continue
+        value = float(np.median(values)) if statistic == "median" else float(
+            np.quantile(values, 0.85)
+        )
+        ci_lo, ci_hi = analysis._bootstrap_ci(values, statistic)
+        rolling.append(
+            {
+                "ts": entry.end_ts,
+                "value": value,
+                "ci_lo": ci_lo,
+                "ci_hi": ci_hi,
+                "n": n,
+                "is_early": n < analysis._MIN_WINDOWS,
+            }
+        )
+    return {
+        "label": _BASE_LABELS[kind],
+        "method": method,
+        "windows": [entry.public() for entry in entries],
+        "rolling": rolling,
+    }
+
+
+def _capacity_histories(
+    conn: sqlite3.Connection,
+    ledger: Any,
+    windows: Sequence[ForecastWindow],
+    now: float,
+) -> dict[str, dict[str, Any] | None]:
+    histories: dict[str, dict[str, Any] | None] = {kind: None for kind in _HISTORY_KINDS}
+    try:
+        records = analysis._load_breakdown_records(conn)
+        newest = conn.execute("SELECT MAX(ts) FROM requests").fetchone()[0]
+    except Exception:
+        return histories
+    newest_request_ts = float(newest) if newest is not None else None
+    for kind in _HISTORY_KINDS:
+        try:
+            entries = _completed_history_windows(conn, kind, ledger, now)
+            live = next(
+                (w for w in windows if w.kind == kind and w.scope_model is None), None
+            )
+            if live is not None:
+                live_entry = _live_history_window(live, ledger, records, newest_request_ts)
+                if live_entry is not None:
+                    entries.append(live_entry)
+            histories[kind] = _capacity_history(kind, entries)
+        except Exception:
+            histories[kind] = None
+    return histories
+
+
+def _capacity_early(
+    capacity: dict[str, Any] | None, history: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    if not capacity or "insufficient" not in capacity:
+        return None
+    if not history or not history["rolling"]:
+        return None
+    point = history["rolling"][-1]
+    return {
+        "value": point["value"],
+        "ci_lo": point["ci_lo"],
+        "ci_hi": point["ci_hi"],
+        "n": point["n"],
+        "need": analysis._MIN_WINDOWS,
+        "method": f"{history['method']} (early)",
+        # The last rolling point always ends at the newest entry.
+        "includes_live": bool(history["windows"][-1]["is_live"]),
+    }
 
 
 def _window(
@@ -294,7 +511,7 @@ def build_forecast(
     groups_by_kind: dict[str, list[Any]] = {}
     ledger: Any = None
     capacity_failed = False
-    if with_capacity and paces:
+    if with_capacity:
         # Pricing the ledger can raise (e.g. an unpriced model); capacity is
         # optional, so that degrades to null instead of failing the forecast.
         try:
@@ -321,6 +538,18 @@ def build_forecast(
         )
         windows.append(_window(pace, current_time, ghosts, capacity))
 
+    capacity_history: dict[str, dict[str, Any] | None] | None = None
+    if with_capacity:
+        if capacity_failed or ledger is None:
+            capacity_history = {kind: None for kind in _HISTORY_KINDS}
+        else:
+            capacity_history = _capacity_histories(conn, ledger, windows, current_time)
+        for window in windows:
+            if window.scope_model is None:
+                window.capacity_early = _capacity_early(
+                    window.capacity, capacity_history.get(window.kind)
+                )
+
     latest = conn.execute("SELECT MAX(ts) FROM gauge_samples").fetchone()[0]
     return Forecast(
         generated_at=current_time,
@@ -328,6 +557,7 @@ def build_forecast(
         windows=windows,
         sampler=_sampler(conn, cfg),
         latest_sample_ts=float(latest) if latest is not None else None,
+        capacity_history=capacity_history,
     )
 
 
@@ -340,6 +570,22 @@ def forecast_to_dict(forecast: Forecast) -> dict[str, Any]:
 def _clock(ts: float, now: float) -> str:
     moment = datetime.fromtimestamp(ts)
     return moment.strftime("%H:%M") if ts - now < 86_400.0 else moment.strftime("%a %H:%M")
+
+
+def _capacity_text(window: ForecastWindow) -> str:
+    capacity = window.capacity
+    if not capacity:
+        return ""
+    if "value" in capacity:
+        return f" · 100% ≈ ${capacity['value']:,.0f} (n={capacity['n']})"
+    early = window.capacity_early
+    if early:
+        return f" · early ≈ ${early['value']:,.0f} (n={early['n']} of {early['need']})"
+    insufficient = capacity.get("insufficient") or {}
+    return (
+        f" · $ size insufficient (n={insufficient.get('have')}, "
+        f"need {insufficient.get('need')})"
+    )
 
 
 def render_lines(forecast: Forecast) -> str:
@@ -367,6 +613,7 @@ def render_lines(forecast: Forecast) -> str:
                 line += f" (cap ~{_clock(window.cap_ts_mid, now)})"
         if window.verdict == "capped":
             line += " [capped]"
+        line += _capacity_text(window)
         lines.append(line)
     return "\n".join(lines) + "\n"
 

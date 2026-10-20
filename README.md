@@ -98,8 +98,14 @@ in the `env` block of `~/.claude/settings.json` (`:`-separated):
 "CLAUDE_CODE_PLUGIN_DIRS": "~/.claude/mods/sidebar:~/code/claude-value-tracker/mods/better-usage"
 ```
 
-Then type `/better-usage` (or `/better-usage 5h`, `/better-usage week`). In the
+Then type `/better-usage` (or `/better-usage 5h`, `week`, `budget`). In the
 pane, `r` refreshes, `v` switches the view and `p` toggles the past-window line.
+The `budget` view charts each window's implied list-price size as a dot. Over
+the dots it draws a rolling estimate across the last 12 windows, inside its
+95% band, so a limit change shows up as the line moving. The line is dashed
+while fewer than 12 windows are available. Before 12 windows exist, the
+weekly header shows an early estimate from those available, with its count
+and interval.
 The checkout path and the `uv` binary are settings of the mod (`/config`).
 Develop with `claude plugin validate mods/better-usage` and
 `claude plugin test mods/better-usage`.

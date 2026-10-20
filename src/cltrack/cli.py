@@ -57,7 +57,7 @@ def _parser() -> argparse.ArgumentParser:
 
     forecast = subparsers.add_parser(
         "forecast",
-        help="project live limit windows to their reset (no transcript scan)",
+        help="project live limit windows to their reset (no scan unless --ingest)",
     )
     forecast.add_argument(
         "--json",
@@ -75,6 +75,11 @@ def _parser() -> argparse.ArgumentParser:
         default=6,
         metavar="N",
         help="completed windows to include as ghosts (default: 6)",
+    )
+    forecast.add_argument(
+        "--ingest",
+        action="store_true",
+        help="run the incremental transcript scan before forecasting",
     )
 
     subparsers.add_parser("ingest", help="scan transcripts into the ledger")
@@ -192,6 +197,8 @@ def _run_forecast(args: argparse.Namespace) -> int:
     cfg = _load_config()
     conn = _connect(cfg)
     try:
+        if args.ingest:
+            ingest.scan(conn, roots=_projects_root(cfg))
         result = forecast.build_forecast(
             conn,
             cfg,

@@ -38,6 +38,46 @@ export type ForecastWindow = {
   verdict: 'ok' | 'tight' | 'will_cap' | 'capped' | null
   ghosts: Ghost[]
   capacity?: Capacity | null
+  /** A provisional size from fewer windows than the main estimate needs. */
+  capacity_early?: EarlyCapacity | null
+}
+
+export type EarlyCapacity = {
+  value: number
+  ci_lo: number | null
+  ci_hi: number | null
+  n: number
+  need: number
+  method: string
+  includes_live: boolean
+}
+
+/** One window's implied size: list-price dollars behind 100% of it. */
+export type SizePoint = {
+  start_ts: number
+  end_ts: number
+  c_hat: number
+  p_end: number
+  is_live: boolean
+  contaminated: boolean
+  from_rejection: boolean
+}
+
+/** The size estimate over the trailing (up to 12) windows ending at `ts`. */
+export type RollingSize = {
+  ts: number
+  value: number
+  ci_lo: number | null
+  ci_hi: number | null
+  n: number
+  is_early: boolean
+}
+
+export type SizeHistory = {
+  label: string
+  method: string
+  windows: SizePoint[]
+  rolling: RollingSize[]
 }
 
 export type Forecast = {
@@ -46,10 +86,11 @@ export type Forecast = {
   windows: ForecastWindow[]
   sampler: { last_success: number | null; is_healthy: boolean; consecutive_failures: number } | null
   latest_sample_ts: number | null
+  capacity_history?: { five_hour: SizeHistory | null; seven_day: SizeHistory | null } | null
 }
 
 /** Which windows the pane charts. */
-export type View = 'both' | 'five_hour' | 'seven_day'
+export type View = 'both' | 'five_hour' | 'seven_day' | 'budget'
 
 declare module 'claude-code' {
   interface PluginState {

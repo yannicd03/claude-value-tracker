@@ -1,8 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Forecast, ForecastWindow, View } from '../types'
-import { COLORS, clock, duration, plotWindow, summarize, svgWindow } from './chart'
+import type { Forecast, ForecastWindow, SizeHistory, View } from '../types'
+import { COLORS, clock, duration, plotHistory, plotWindow, summarize, summarizeHistory, svgHistory, svgWindow } from './chart'
 
 const PANE = 'better-usage'
 const TITLE = 'Usage forecast'
@@ -16,8 +16,8 @@ const view = atom({ plugin: 'better-usage', key: 'view' } as const, 'both')
 const showGhosts = atom({ plugin: 'better-usage', key: 'showGhosts' } as const, true)
 const isOpen = atom({ plugin: 'better-usage', key: 'isOpen' } as const, false)
 
-const VIEWS: View[] = ['both', 'five_hour', 'seven_day']
-const VIEW_LABEL: Record<View, string> = { both: '5h + week', five_hour: '5h', seven_day: 'week' }
+const VIEWS: View[] = ['both', 'five_hour', 'seven_day', 'budget']
+const VIEW_LABEL: Record<View, string> = { both: '5h + week', five_hour: '5h', seven_day: 'week', budget: '$ size over time' }
 const TONE: Record<string, number> = {
   ok: 0x66bb6a,
   tight: COLORS.proj,
@@ -32,9 +32,15 @@ const hex = (c: number) => `#${c.toString(16).padStart(6, '0')}`
 export function shownWindows(data: Forecast, which: View): ForecastWindow[] {
   return data.windows.filter(w => {
     if (w.scope_model !== null && w.last_pct <= 0) return false
-    if (which === 'both') return true
+    if (which === 'both' || which === 'budget') return true
     return which === 'five_hour' ? w.kind === 'five_hour' : w.kind !== 'five_hour'
   })
+}
+
+/** The size histories the budget view charts, 5-hour first. */
+export function shownHistories(data: Forecast): SizeHistory[] {
+  const all = data.capacity_history
+  return all ? [all.five_hour, all.seven_day].filter((x): x is SizeHistory => x !== null) : []
 }
 
 /** `/better-usage week` and friends. */
@@ -44,6 +50,7 @@ export function viewFromArgs(args: string): View | null {
   if (['5h', '5', 'five', 'five_hour', 'session'].includes(a)) return 'five_hour'
   if (['w', 'week', 'weekly', '7d', 'seven_day'].includes(a)) return 'seven_day'
   if (['both', 'all'].includes(a)) return 'both'
+  if (['budget', 'size', '$', 'history', 'trend'].includes(a)) return 'budget'
   return null
 }
 
@@ -66,7 +73,7 @@ async function refresh($: EngineInterface, runner: Runner): Promise<void> {
     // `cltrack sample` is gated by the tracker's min interval and 429 backoff,
     // so asking every refresh never polls the usage endpoint harder than its hook does.
     await cltrack($, runner, ['sample']).catch(() => undefined)
-    const ran = await cltrack($, runner, ['forecast', '--json', '--capacity', '--history', '6'])
+    const ran = await cltrack($, runner, ['forecast', '--json', '--capacity', '--ingest', '--history', '6'])
     if (ran.exitCode !== 0) {
       const why = (ran.stderr.trim().split('\n').pop() ?? '').slice(0, 300)
       await update($, error, () => `cltrack forecast exited ${ran.exitCode}${why ? `: ${why}` : ''}`)
@@ -96,7 +103,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: 'better-usage',
       description: 'Chart the 5-hour and weekly limits with an extrapolated path to the cap',
-      argumentHint: '[5h|week|both]',
+      argumentHint: '[5h|week|both|budget]',
     })
     $.clock.every(REFRESH_MS, () => void refreshIfOpen($, runner).catch(() => undefined))
     return next(e)
@@ -154,6 +161,63 @@ export const register: Register = (on, options) => {
     }
 
     const off = data.utc_offset_seconds
+    const age = data.latest_sample_ts === null ? null : now - data.latest_sample_ts
+    const sampler = data.sampler === null ? '' : data.sampler.is_healthy ? ' · sampler ok' : ' · sampler unhealthy'
+    const footer = (
+      <Text dimColor>
+        {`updated ${fetched ? clock(fetched, off) : '–'} · last sample ${age === null ? 'none' : `${duration(age)} ago`}${sampler}`}
+        {failure ? ` · ${failure}` : ''}
+      </Text>
+    )
+
+    if (which === 'budget') {
+      const histories = shownHistories(data)
+      const rows = Math.max(6, Math.min(16, Math.floor((bodyRows - 4 - histories.length * 3) / Math.max(1, histories.length))))
+      return (
+        <Box flexDirection="column">
+          {histories.length === 0 && <Text dimColor>No size history yet: it needs the ledger and at least one window at 20% or more.</Text>}
+          {histories.map(hist => {
+            const s = summarizeHistory(hist, off)
+            const key = `size-${hist.label}`
+            const chart =
+              e.surface === 'terminal' && 'Raster' in ui ? (
+                (() => {
+                  const canvas = plotHistory(hist, { columns, rows, now, utcOffset: off })
+                  const { Raster } = ui
+                  return <Raster key={key} columns={canvas.columns} rows={canvas.rows} cells={canvas.encode()} />
+                })()
+              ) : 'Svg' in ui ? (
+                (() => {
+                  const { Svg } = ui
+                  const height = Math.max(160, rows * 18)
+                  return <Svg source={svgHistory(hist, { width: 640, height, now, utcOffset: off })} alt={`${s.headline}; ${s.detail}`} width={640} height={height} />
+                })()
+              ) : null
+            return (
+              <Box flexDirection="column" marginBottom={1}>
+                <Text bold>{s.headline}</Text>
+                <Text dimColor>{s.detail}</Text>
+                {chart}
+              </Box>
+            )
+          })}
+          <Text>
+            <Text color={hex(COLORS.used)}>⣿ one window</Text>
+            {'  '}
+            <Text color={hex(COLORS.cap)}>⣿ live window</Text>
+            {'  '}
+            <Text color={hex(COLORS.proj)}>━ estimate (last 12)</Text>
+            {'  '}
+            <Text color={hex(COLORS.proj)}>{'╌ early (<12)'}</Text>
+            {'  '}
+            <Text color={hex(COLORS.band)}>⠢ 95% range</Text>
+          </Text>
+          {controls}
+          {footer}
+        </Box>
+      )
+    }
+
     const windows = shownWindows(data, which)
     const chartRows = Math.max(6, Math.min(16, Math.floor((bodyRows - 4 - windows.length * 4) / Math.max(1, windows.length))))
     const cards = windows.map(w => {
@@ -199,8 +263,6 @@ export const register: Register = (on, options) => {
       )
     })
 
-    const age = data.latest_sample_ts === null ? null : now - data.latest_sample_ts
-    const sampler = data.sampler === null ? '' : data.sampler.is_healthy ? ' · sampler ok' : ' · sampler unhealthy'
     return (
       <Box flexDirection="column">
         {windows.length === 0 && <Text dimColor>No live limit window in the gauge history.</Text>}
@@ -222,10 +284,7 @@ export const register: Register = (on, options) => {
           )}
         </Text>
         {controls}
-        <Text dimColor>
-          {`updated ${fetched ? clock(fetched, off) : '–'} · last sample ${age === null ? 'none' : `${duration(age)} ago`}${sampler}`}
-          {failure ? ` · ${failure}` : ''}
-        </Text>
+        {footer}
       </Box>
     )
   })
