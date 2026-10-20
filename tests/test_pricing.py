@@ -27,7 +27,8 @@ def test_every_model_on_this_machine_is_priced():
         "claude-opus-5", "claude-opus-5[1m]", "claude-opus-4-8", "claude-opus-4-7",
         "claude-opus-4-6", "claude-sonnet-5", "claude-sonnet-4-6",
         "claude-haiku-4-5-20251001", "claude-fable-5-1", "claude-opus-5-5",
-        "claude-opus-5-5[1m]",
+        "claude-opus-5-5[1m]", "claude-sonnet-5-5", "claude-sonnet-5-5[1m]",
+        "claude-haiku-5-5", "claude-fable-5",
     ):
         assert pricing.price_for(model).input > 0
 
@@ -119,3 +120,27 @@ def test_unknown_model_is_still_fatal():
     """Guard against the non-billable list becoming a silent catch-all."""
     with pytest.raises(pricing.UnknownModelError):
         pricing.weighted_cost_usd("claude-not-a-real-model", {"input": 1})
+
+
+def test_sonnet_5_5_list_price_and_cache_read_rate():
+    p = pricing.price_for("claude-sonnet-5-5")
+    assert (p.input, p.output) == (2.00, 10.00)
+    assert (p.cache_write_5m, p.cache_write_1h) == pytest.approx((2.50, 4.00))
+    assert p.cache_read == pytest.approx(0.10)
+
+
+def test_fable_5_has_the_standard_cache_read_rate():
+    assert pricing.price_for("claude-fable-5").cache_read == pytest.approx(1.00)
+
+
+def test_haiku_5_5_is_priced_by_prompt_length():
+    # At the threshold: the short-prompt tier ($0.10 in, $0.50 out per MTok).
+    short = {"input": 40_000, "cache_read": 60_000, "output": 1_000_000}
+    assert pricing.weighted_cost_usd("claude-haiku-5-5", short) == pytest.approx(
+        0.10 * 0.04 + 0.01 * 0.06 + 0.50
+    )
+    # One token over, counting cache writes: the whole request moves tier.
+    long = {"input": 40_000, "cache_read": 60_000, "cache_write_5m": 1, "output": 1_000_000}
+    assert pricing.weighted_cost_usd("claude-haiku-5-5", long) == pytest.approx(
+        0.50 * 0.04 + 0.05 * 0.06 + 0.625 / 1_000_000 + 2.50
+    )

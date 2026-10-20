@@ -55,6 +55,28 @@ def _parser() -> argparse.ArgumentParser:
         help="skip the incremental transcript scan before rendering",
     )
 
+    forecast = subparsers.add_parser(
+        "forecast",
+        help="project live limit windows to their reset (no transcript scan)",
+    )
+    forecast.add_argument(
+        "--json",
+        action="store_true",
+        help="write the forecast as JSON",
+    )
+    forecast.add_argument(
+        "--capacity",
+        action="store_true",
+        help="include the capacity estimate per window (slower)",
+    )
+    forecast.add_argument(
+        "--history",
+        type=int,
+        default=6,
+        metavar="N",
+        help="completed windows to include as ghosts (default: 6)",
+    )
+
     subparsers.add_parser("ingest", help="scan transcripts into the ledger")
     subparsers.add_parser("sample", help="take one utilization gauge sample")
     subparsers.add_parser("diagnose", help="show sampler health and configuration")
@@ -164,6 +186,34 @@ def _run_value(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _run_forecast(args: argparse.Namespace) -> int:
+    from . import forecast
+
+    cfg = _load_config()
+    conn = _connect(cfg)
+    try:
+        result = forecast.build_forecast(
+            conn,
+            cfg,
+            history=args.history,
+            with_capacity=args.capacity,
+        )
+        if args.json:
+            sys.stdout.write(
+                json.dumps(
+                    forecast.forecast_to_dict(result),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+            return 0
+        sys.stdout.write(forecast.render_lines(result))
+        return 0
+    finally:
+        conn.close()
+
+
 def _run_ingest() -> int:
     cfg = _load_config()
     conn = _connect(cfg)
@@ -260,6 +310,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "value":
             return _run_value(args)
+        if args.command == "forecast":
+            return _run_forecast(args)
         if args.command == "ingest":
             return _run_ingest()
         if args.command == "sample":

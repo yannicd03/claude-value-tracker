@@ -1,0 +1,21 @@
+{
+  "name": "better-usage",
+  "version": "0.1.0",
+  "description": "/better-usage: charts of the live 5-hour and weekly Claude limit windows with an extrapolated path to the cap, drawn from claude-value-tracker's gauge samples",
+  "author": { "name": "Yannic" },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "repo": {
+      "type": "string",
+      "title": "Tracker checkout",
+      "description": "Path of the claude-value-tracker checkout whose `cltrack forecast` feeds the charts.",
+      "default": "~/code/claude-value-tracker"
+    },
+    "uv": {
+      "type": "string",
+      "title": "uv executable",
+      "description": "The uv binary used to run cltrack.",
+      "default": "uv"
+    }
+  }
+}

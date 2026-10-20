@@ -15,6 +15,17 @@ Opus 5.5 was added from the same skill's `shared/models.md` (bundle 2.1.280,
 2026-09-23): $4 / $20 per MTok, cache reads $0.20. No distinct cache-write
 multiplier is stated there, so the standard 1.25x / 2.00x apply.
 
+Sonnet 5.5 and Haiku 5.5 were added from the live pricing page
+(platform.claude.com/docs/en/about-claude/pricing, read 2026-10-20), which also
+corrected Fable 5's cache read to the standard 0.10x ($1; only Fable 5.1 has
+0.025x). The bundled skill table that day still said $0.20 for Sonnet 5.5 cache
+reads; the live page says $0.10 (0.05x), and the live page wins.
+    Sonnet 5.5 : $2 / $10, writes $2.50 / $4, cache read $0.10
+    Haiku 5.5  : priced by prompt length. Up to 100,000 prompt tokens
+                 $0.10 / $0.50 (writes $0.125 / $0.20, read $0.01); over that
+                 $0.50 / $2.50 (writes $0.625 / $1, read $0.05). A request's
+                 prompt length counts input, cache reads and cache writes.
+
 OPEN QUESTION (SPEC.md 3.1): whether >200K-token requests on 1M-context models
 carry a long-context premium. This machine runs `claude-opus-5[1m]`. Until it is
 confirmed against the live pricing page, `LONG_CONTEXT_PREMIUM_CONFIRMED` stays
@@ -67,15 +78,23 @@ class Price:
 # Keyed by normalised model id (see `normalise_model`).
 PRICES: dict[str, Price] = {
     "claude-fable-5-1": Price.from_base(10.00, 50.00, cache_read_multiplier=0.025),
-    "claude-fable-5": Price.from_base(10.00, 50.00, cache_read_multiplier=0.025),
+    "claude-fable-5": Price.from_base(10.00, 50.00),
     "claude-opus-5-5": Price.from_base(4.00, 20.00, cache_read_multiplier=0.05),
     "claude-opus-5": Price.from_base(5.00, 25.00),
     "claude-opus-4-8": Price.from_base(5.00, 25.00),
     "claude-opus-4-7": Price.from_base(5.00, 25.00),
     "claude-opus-4-6": Price.from_base(5.00, 25.00),
+    "claude-sonnet-5-5": Price.from_base(2.00, 10.00, cache_read_multiplier=0.05),
     "claude-sonnet-5": Price.from_base(2.00, 10.00),
     "claude-sonnet-4-6": Price.from_base(3.00, 15.00),
+    "claude-haiku-5-5": Price.from_base(0.10, 0.50),
     "claude-haiku-4-5": Price.from_base(1.00, 5.00),
+}
+
+#: Models priced by prompt length: above `threshold` prompt tokens (input plus
+#: cache reads and writes) the whole request moves to the second price.
+LONG_PROMPT_PRICES: dict[str, tuple[int, Price]] = {
+    "claude-haiku-5-5": (100_000, Price.from_base(0.50, 2.50)),
 }
 
 #: Ledger token classes, in the canonical order used by the weight-fitting code.
@@ -139,6 +158,12 @@ def weighted_cost_usd(model: str, tokens: dict[str, int]) -> float:
             )
         return 0.0
     p = price_for(model)
+    tier = LONG_PROMPT_PRICES.get(normalise_model(model))
+    if tier is not None:
+        threshold, long_price = tier
+        prompt = sum(tokens.get(cls, 0) for cls in TOKEN_CLASSES if cls != "output")
+        if prompt > threshold:
+            p = long_price
     return sum(
         getattr(p, cls) * tokens.get(cls, 0) / 1_000_000.0 for cls in TOKEN_CLASSES
     )

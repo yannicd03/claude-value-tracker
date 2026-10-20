@@ -33,3 +33,6 @@ config.toml
 .idea/
 .vscode/
 *.swp
+
+# Claude Code mods: the engine lays its type declarations here on every load.
+mods/*/.claude-plugin/types/

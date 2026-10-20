@@ -80,6 +80,30 @@ Set the plan name, what you pay and the currency. Without them everything works
 except the value report, which will tell you the plan cost is unset rather than
 invent one.
 
+## Live forecast: `/better-usage`
+
+`mods/better-usage` is a Claude Code mod that charts the live 5-hour and
+weekly windows in a pane. Each chart shows usage so far, an even-pace line,
+the median path of your recent windows, and a projection to the reset. The
+projection is a band between the window-average rate and the recent rate,
+and it marks when the band crosses the cap. Where enough windows exist, it
+also shows what 100% of a window is worth at API list prices. Its data
+comes from `cltrack forecast --json`, which reads the gauge history and
+never ingests transcripts.
+
+Load it in every session by adding the folder to `CLAUDE_CODE_PLUGIN_DIRS`
+in the `env` block of `~/.claude/settings.json` (`:`-separated):
+
+```json
+"CLAUDE_CODE_PLUGIN_DIRS": "~/.claude/mods/sidebar:~/code/claude-value-tracker/mods/better-usage"
+```
+
+Then type `/better-usage` (or `/better-usage 5h`, `/better-usage week`). In the
+pane, `r` refreshes, `v` switches the view and `p` toggles the past-window line.
+The checkout path and the `uv` binary are settings of the mod (`/config`).
+Develop with `claude plugin validate mods/better-usage` and
+`claude plugin test mods/better-usage`.
+
 ## Privacy
 
 - The database stores **counts, model names, timestamps and project slugs only**
