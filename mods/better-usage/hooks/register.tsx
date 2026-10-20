@@ -16,8 +16,13 @@ const view = atom({ plugin: 'better-usage', key: 'view' } as const, 'both')
 const showGhosts = atom({ plugin: 'better-usage', key: 'showGhosts' } as const, true)
 const isOpen = atom({ plugin: 'better-usage', key: 'isOpen' } as const, false)
 
-const VIEWS: View[] = ['both', 'five_hour', 'seven_day', 'budget']
-const VIEW_LABEL: Record<View, string> = { both: '5h + week', five_hour: '5h', seven_day: 'week', budget: '$ size over time' }
+/**
+ * `v` toggles between the pacing view (both windows) and the value view. The
+ * single-window pacing views stay reachable as `/better-usage 5h` and `week`.
+ */
+export function nextView(current: View): View {
+  return current === 'budget' ? 'both' : 'budget'
+}
 const TONE: Record<string, number> = {
   ok: 0x66bb6a,
   tight: COLORS.proj,
@@ -143,8 +148,8 @@ export const register: Register = (on, options) => {
           key="view"
           hotkey="v"
           plain
-          label={`v: ${VIEW_LABEL[which]}`}
-          onPress={() => update($, view, v => VIEWS[(VIEWS.indexOf(v) + 1) % VIEWS.length]!)}
+          label={which === 'budget' ? 'v: pacing view' : 'v: value view'}
+          onPress={() => update($, view, nextView)}
         />
         <Button key="ghosts" hotkey="p" plain label={ghosts ? 'p: hide past' : 'p: show past'} onPress={() => update($, showGhosts, g => !g)} />
       </Box>

@@ -99,7 +99,8 @@ in the `env` block of `~/.claude/settings.json` (`:`-separated):
 ```
 
 Then type `/better-usage` (or `/better-usage 5h`, `week`, `budget`). In the
-pane, `r` refreshes, `v` switches the view and `p` toggles the past-window line.
+pane, `r` refreshes, `v` toggles between the pacing view and the value view,
+and `p` toggles the past-window line.
 The `budget` view charts each window's implied list-price size as a dot. Over
 the dots it draws a rolling estimate across the last 12 windows, inside its
 95% band, so a limit change shows up as the line moving. The line is dashed

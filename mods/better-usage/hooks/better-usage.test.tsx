@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 
 import type { Forecast, ForecastWindow, SizeHistory } from '../types'
 import { Canvas, base64, budget, dayTicks, niceMax, plotHistory, plotWindow, summarize, summarizeHistory, svgHistory, svgWindow, ticks, typicalPath } from './chart'
-import { expandHome, shownHistories, shownWindows, viewFromArgs } from './register'
+import { expandHome, nextView, shownHistories, shownWindows, viewFromArgs } from './register'
 
 const HOUR = 3_600
 const START = 1_760_000_400 // a whole hour in UTC
@@ -174,6 +174,7 @@ test('views and arguments', () => {
   expect(shownWindows(FORECAST, 'seven_day').map(w => w.label)).toEqual(['Weekly'])
   expect([viewFromArgs('week'), viewFromArgs(' 5h '), viewFromArgs(''), viewFromArgs('x'), viewFromArgs('budget')]).toEqual(['seven_day', 'five_hour', null, null, 'budget'])
   expect(shownHistories(FORECAST).map(h => h.label)).toEqual(['Weekly'])
+  expect([nextView('both'), nextView('budget'), nextView('five_hour'), nextView('seven_day')]).toEqual(['budget', 'both', 'budget', 'budget'])
   expect(expandHome('~/code/t', '/home/u')).toBe('/home/u/code/t')
 })
 
@@ -205,12 +206,12 @@ test('/better-usage opens the pane and draws the charts from cltrack forecast', 
 
   const desktop = await $.ui.mount({ plugin: 'better-usage', surface: 'desktop', component: 'Pane', requestId: 'better-usage', props } as never)
   expect(await desktop.find({ type: 'Svg' } as never)).toBeDefined()
+  expect(await desktop.find({ text: 'v: value view' })).toBeDefined()
   await desktop.press({ key: 'view' })
-  expect(await desktop.find({ text: 'v: 5h' })).toBeDefined()
-  await desktop.press({ key: 'view' })
-  await desktop.press({ key: 'view' })
-  expect(await desktop.find({ text: 'v: $ size over time' })).toBeDefined()
+  expect(await desktop.find({ text: 'v: pacing view' })).toBeDefined()
   expect(await desktop.find({ text: /^Weekly: 100% ≈ \$230/ })).toBeDefined()
+  await desktop.press({ key: 'view' })
+  expect(await desktop.find({ text: 'v: value view' })).toBeDefined()
   await desktop.unmount()
 })
 
