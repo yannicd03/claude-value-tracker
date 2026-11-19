@@ -1,5 +1,5 @@
 {
-  "name": "claude-value-tracker",
+  "name": "claude-cockpit",
   "description": "A dedicated dashboard for Claude subscription value, capacity, and limit drift.",
   "version": "0.1.0",
   "author": {

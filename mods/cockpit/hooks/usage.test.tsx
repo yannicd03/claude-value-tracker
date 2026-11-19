@@ -1,8 +1,9 @@
 import { expect, mock, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
 
 import type { Forecast, ForecastWindow, SizeHistory } from '../types'
-import { Canvas, base64, budget, dayTicks, niceMax, plotHistory, plotWindow, summarize, summarizeHistory, svgHistory, svgWindow, ticks, typicalPath } from './chart'
-import { expandHome, nextView, shownHistories, shownWindows, viewFromArgs } from './register'
+import { Canvas, base64, budget, dayTicks, niceMax, plotHistory, plotWindow, summarize, summarizeHistory, svgHistory, svgWindow, ticks, typicalPath } from './usage-chart'
+import { expandHome, nextView, shownHistories, shownWindows, viewFromArgs } from './usage'
 
 const HOUR = 3_600
 const START = 1_760_000_400 // a whole hour in UTC
@@ -178,9 +179,12 @@ test('views and arguments', () => {
   expect(expandHome('~/code/t', '/home/u')).toBe('/home/u/code/t')
 })
 
-test('/better-usage opens the pane and draws the charts from cltrack forecast', async ($, on) => {
+const PROPS = { title: 'Cockpit', isFocused: false, bodyColumns: 56, placement: 'dock', scroll: { offset: 0, bodyRows: 50 }, view: {} }
+
+/** The engine beneath the sidebar for a usage test: cltrack answers FORECAST, Linear answers nothing. */
+function usageBottoms(on: Parameters<TestBody>[1], runs: string[][] = []) {
+  mock.store(on)
   mock.clock(on, { now: (START + 2 * HOUR) * 1000 })
-  const runs: string[][] = []
   on('process.run', ($, e) => {
     runs.push([...e.argv])
     const stdout = e.argv.includes('forecast') ? JSON.stringify(FORECAST) : ''
@@ -188,23 +192,33 @@ test('/better-usage opens the pane and draws the charts from cltrack forecast', 
   })
   on('ui.open', () => ({ value: { isPlaced: true } }) as never)
   on('command.register', () => ({ value: undefined }) as never)
+  on('tool.register', () => ({ value: undefined }) as never)
+  on('mcp.call', () => ({ value: { content: [{ type: 'text', text: 'not connected' }], isError: true } }) as never)
   on('env.get', () => ({ value: '/home/u' }) as never)
   on('session.start', ($, e) => ({ cwd: e.cwd }))
+}
+
+const mountPane = ($: Parameters<TestBody>[0], surface: 'terminal' | 'desktop') =>
+  $.ui.mount({ plugin: 'cockpit', surface, component: 'Pane', requestId: 'cockpit', props: PROPS } as never)
+
+test('/better-usage opens the sidebar on the usage view and draws the charts from cltrack forecast', async ($, on) => {
+  const runs: string[][] = []
+  usageBottoms(on, runs)
   await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
 
   const ran = await $.command.run({ command: 'better-usage', args: 'both' } as never)
-  expect(ran.text).toBe('Usage forecast opened.')
+  expect(ran.text).toBe('Usage view opened in the cockpit.')
 
-  const props = { title: 'Usage forecast', isFocused: false, bodyColumns: 70, placement: 'dock', scroll: { bodyRows: 40 } }
-  const terminal = await $.ui.mount({ plugin: 'better-usage', surface: 'terminal', component: 'Pane', requestId: 'better-usage', props } as never)
+  const terminal = await mountPane($, 'terminal')
   await terminal.press({ key: 'refresh' })
-  expect(runs.some(r => r.includes('forecast') && r.includes('--capacity') && r.includes('--ingest') && r.includes('/home/u/code/claude-value-tracker'))).toBe(true)
+  expect(runs.some(r => r.includes('forecast') && r.includes('--capacity') && r.includes('--ingest') && r.includes('/home/u/code/claude-cockpit'))).toBe(true)
   expect(runs.some(r => r.includes('sample'))).toBe(true)
   expect(await terminal.find({ type: 'Raster' } as never)).toBeDefined()
   expect(await terminal.find({ text: /cap hit ≈/ })).toBeDefined()
+  expect(await terminal.find({ text: 'Ready' })).toBeDefined()
   await terminal.unmount()
 
-  const desktop = await $.ui.mount({ plugin: 'better-usage', surface: 'desktop', component: 'Pane', requestId: 'better-usage', props } as never)
+  const desktop = await mountPane($, 'desktop')
   expect(await desktop.find({ type: 'Svg' } as never)).toBeDefined()
   expect(await desktop.find({ text: 'v: value view' })).toBeDefined()
   await desktop.press({ key: 'view' })
@@ -213,6 +227,19 @@ test('/better-usage opens the pane and draws the charts from cltrack forecast', 
   await desktop.press({ key: 'view' })
   expect(await desktop.find({ text: 'v: value view' })).toBeDefined()
   await desktop.unmount()
+})
+
+test('/better-usage week opens the usage view on the weekly window alone', async ($, on) => {
+  usageBottoms(on)
+  await $.session.start({ cwd: '/p', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'better-usage', args: 'week' } as never)
+
+  const ui = await mountPane($, 'terminal')
+  await ui.press({ key: 'refresh' })
+  expect(await ui.find({ text: 'Weekly' })).toBeDefined()
+  expect(await ui.find({ text: '5-hour' })).toBe(undefined)
+  expect(await ui.find({ key: 'help' })).toBe(undefined)
+  await ui.unmount()
 })
 
 test('movement is measured from the first full estimate once there is one', () => {

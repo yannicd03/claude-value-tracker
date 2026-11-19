@@ -1,12 +1,12 @@
 {
-  "name": "claude-value-tracker",
+  "name": "claude-cockpit",
   "description": "Tools for measuring what a Claude subscription actually delivers: token ledger, estimated limit capacity, and limit drift over time.",
   "owner": {
     "name": "yannicd03"
   },
   "plugins": [
     {
-      "name": "claude-value-tracker",
+      "name": "claude-cockpit",
       "source": "./",
       "description": "A dedicated dashboard for Claude subscription value, capacity, and limit drift.",
       "version": "0.1.0",

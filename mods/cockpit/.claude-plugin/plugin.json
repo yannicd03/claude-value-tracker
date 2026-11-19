@@ -1,0 +1,23 @@
+{
+  "name": "cockpit",
+  "version": "0.2.0",
+  "description": "A side pane with two views, switched at its top right: the tasks view (what Claude is doing now, the Linear issues being worked on, the ones that need you and the project's next ones, progress trackers linted at every turn's end, tasks, the last reply's suggested answers and copyable values, and messages since the last commit/push/wiki/docs dispatch) and the usage view (/better-usage: the 5-hour and weekly limit windows charted with an extrapolated path to the cap, from claude-cockpit's cltrack). Claude's <copy> and <reply> tags in replies become links that copy or fill the prompt.",
+  "author": {
+    "name": "Yannic"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "repo": {
+      "type": "string",
+      "title": "Tracker checkout",
+      "description": "Path of the claude-cockpit checkout whose `cltrack forecast` feeds the usage view.",
+      "default": "~/code/claude-cockpit"
+    },
+    "uv": {
+      "type": "string",
+      "title": "uv executable",
+      "description": "The uv binary used to run cltrack.",
+      "default": "uv"
+    }
+  }
+}

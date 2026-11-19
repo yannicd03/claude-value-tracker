@@ -1,7 +1,13 @@
-# claude-value-tracker
+# claude-cockpit
 
-Measure what a Claude Code subscription actually delivers — and detect when the
-usage limits move.
+A cockpit for Claude Code: the **cockpit mod** (a side pane with what Claude is
+doing, your Linear tickets, and live usage-limit forecasts) and **cltrack**,
+which measures what a Claude Code subscription actually delivers and detects
+when the usage limits move.
+
+Formerly `claude-value-tracker`; the cltrack data and config directories keep
+that name (`~/.local/share/claude-value-tracker/`,
+`~/.config/claude-value-tracker/`), so existing history carries over.
 
 ## The problem
 
@@ -61,8 +67,8 @@ cannot be reconstructed later.
 Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone git@github.com:yannicd03/claude-value-tracker.git
-cd claude-value-tracker
+git clone git@github.com:yannicd03/claude-cockpit.git
+cd claude-cockpit
 uv sync
 uv run pytest -q
 ```
@@ -80,36 +86,33 @@ Set the plan name, what you pay and the currency. Without them everything works
 except the value report, which will tell you the plan cost is unset rather than
 invent one.
 
-## Live forecast: `/better-usage`
+## The cockpit mod
 
-`mods/better-usage` is a Claude Code mod that charts the live 5-hour and
-weekly windows in a pane. Each chart shows usage so far, an even-pace line,
-the median path of your recent windows, and a projection to the reset. The
-projection is a band between the window-average rate and the recent rate,
-and it marks when the band crosses the cap. Where enough windows exist, it
-also shows what 100% of a window is worth at API list prices. Its data
-comes from `cltrack forecast --json`, which reads the gauge history and
-never ingests transcripts.
+`mods/cockpit` is a Claude Code mod: a side pane with two views, switched by
+the icons at its top right.
 
-Load it in every session by adding the folder to `CLAUDE_CODE_PLUGIN_DIRS`
-in the `env` block of `~/.claude/settings.json` (`:`-separated):
+- **Tasks view** (`☑☐`): what Claude is doing now; the Linear tickets in
+  progress or mentioned this session; the ones that need you (label `manual`,
+  or blocking others); the project's next Linear issues; progress trackers for
+  long jobs; the session's tasks; a digest of the last reply; and clickable
+  `<copy>` / `<reply>` items from it.
+- **Usage view** (`⣠⣶⣿`): the live 5-hour and weekly windows with usage so far,
+  an even-pace line, the median path of recent windows and a projection to the
+  reset, or (press `v`) each window's list-price size over time. Its data comes
+  from `cltrack forecast --json`.
+
+Load it in every session by adding the folder to `CLAUDE_CODE_PLUGIN_DIRS` in
+the `env` block of `~/.claude/settings.json` (`:`-separated):
 
 ```json
-"CLAUDE_CODE_PLUGIN_DIRS": "~/.claude/mods/sidebar:~/code/claude-value-tracker/mods/better-usage"
+"CLAUDE_CODE_PLUGIN_DIRS": "~/code/claude-cockpit/mods/cockpit"
 ```
 
-Then type `/better-usage` (or `/better-usage 5h`, `week`, `budget`). In the
-pane, `r` refreshes, `v` toggles between the pacing view and the value view,
-and `p` toggles the past-window line.
-The `budget` view charts each window's implied list-price size as a dot. Over
-the dots it draws a rolling estimate across the last 12 windows, inside its
-95% band, so a limit change shows up as the line moving. The line is dashed
-while fewer than 12 windows are available. Before 12 windows exist, the
-weekly header shows an early estimate from those available, with its count
-and interval.
+Commands: `/cockpit` (alias `/sidebar`), `/better-usage [5h|week|budget]`
+opens the usage view. See [`mods/cockpit/README.md`](mods/cockpit/README.md).
 The checkout path and the `uv` binary are settings of the mod (`/config`).
-Develop with `claude plugin validate mods/better-usage` and
-`claude plugin test mods/better-usage`.
+Develop with `claude plugin validate mods/cockpit` and
+`claude plugin test mods/cockpit`.
 
 ## Privacy
 

@@ -1,5 +1,5 @@
 [project]
-name = "claude-value-tracker"
+name = "claude-cockpit"
 version = "0.1.0"
 description = "Track Claude Code token usage against subscription limits; estimate the undisclosed limit capacity and detect when it changes."
 requires-python = ">=3.12"
