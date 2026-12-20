@@ -61,6 +61,17 @@ function unmask(text: string, parts: Masked[]): string {
   return text.replace(MASK, (_m, n: string) => parts[Number(n)]?.raw ?? '')
 }
 
+/**
+ * The text rewritten outside its fences and inline code spans: `edit` sees them masked,
+ * and `restore` gives back the original of any piece it keeps aside.
+ */
+export function editOutsideCode(text: string, edit: (masked: string, restore: (piece: string) => string) => string): string {
+  const { masked, parts } = mask(text)
+  const restore = (piece: string) => unmask(piece, parts)
+
+  return restore(edit(masked, restore))
+}
+
 /** A code span for `value` that its own backticks cannot close early. */
 function codeSpan(value: string): string {
   const longest = Math.max(0, ...[...value.matchAll(/`+/g)].map(m => m[0].length))

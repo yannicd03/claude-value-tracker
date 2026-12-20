@@ -1,6 +1,6 @@
 # cockpit
 
-A Claude Code mod: a side pane that shows what Claude is doing and what is next, plus a usage view of your plan limits. It also turns `<copy>` and `<reply>` tags in Claude's replies into things you can click.
+A Claude Code mod: a side pane that shows what Claude is doing and what is next, plus a usage view of your plan limits. It also turns `<copy>` and `<reply>` tags in Claude's replies into things you can click, and reads a short spoken summary of each answer aloud.
 
 ## The pane
 
@@ -8,6 +8,7 @@ Two views. The button at the top right, a two-row braille icon beside NOW, switc
 
 **Tasks view**, from top to bottom:
 
+- **SUMMARY**: the last answer's management summary. The cockpit asks Claude to end every final answer with one in `<brief>…</brief>`: one to three spoken-style sentences. The transcript hides the tag; the summary shows here. `▶ read` reads it aloud, `■ stop` stops it, `auto ●/○` reads each new summary as its turn ends (kept across sessions). The next request you type clears it. See [Read aloud](#read-aloud).
 - **NOW**: a dot and a word. Green means ready, orange means working (with the request and the current step), red means blocked: waiting on your OK or an answer, or stopped by an error.
 - **WORKING ON**: Linear issues that are in progress, plus issue ids you typed this session (`YAN-12`).
 - **Counters**: `commit push wiki docs`, each with the number of messages since that last happened. Click one to ask Claude to do it; your draft in the prompt box becomes the notes.
@@ -17,7 +18,7 @@ Two views. The button at the top right, a two-row braille icon beside NOW, switc
   - It restarts a stopped poll, ends a tracker whose process is gone, and prunes old finished ones.
   - It flags a stale log, a stalled reading, or a tracker nobody updates.
   - The line under the reply shows `progress ✓` or the problem, the header shows `⚠ n`, and Claude is told once.
-- **LINEAR**: the project's next open issues, in progress first, then by priority. Click an issue to work on it. `⟲` re-reads Linear. When the project has milestones, `‹ ›` step through them (then `No milestone` and `All`), and `⟲` goes back to the current one.
+- **GIT**: the branch and how it stands against its upstream (`↑2 ↓1`, `in sync`, `no upstream`), the counts of conflicted, staged, modified and untracked files and stashes, the first five changed files with their `git status -s` marks (conflicts first), and the last commit. Re-read after every edit, every Bash command that runs git and every turn; `⟲` re-reads now, `(?)` opens the how-to.
 - **TASKS**: Claude's task list for this session.
 - **REPLIES / COPY**: the last reply's `<reply>` answers (click to add one to the prompt) and `<copy>` values (click to copy).
 
@@ -25,8 +26,8 @@ Two views. The button at the top right, a two-row braille icon beside NOW, switc
 
 ## Commands
 
-- `/cockpit` opens the pane. `/cockpit usage` and `/cockpit tasks` switch the view.
-- `/cockpit linear <project>` pins the Linear project, by name or `P-YAN-…` id. Without a name it unpins, and the project is matched to the folder name again.
+- `/cockpit` opens the pane. `/cockpit usage` and `/cockpit tasks` switch the view. `/cockpit voices` lists the voices of the configured TTS model.
+- `/cockpit linear <project>` pins the Linear project behind WORKING ON and NEEDS YOU, by name or `P-YAN-…` id. Without a name it unpins, and the project is matched to the folder name again.
 - `/sidebar …` is the old name of `/cockpit`, with the same subcommands. It is registered a moment after the session starts, and only if no other plugin has `/sidebar`, so the old `sidebar` mod keeps its own command while it is still loaded.
 - `/better-usage [5h|week|both|budget]` opens the usage view.
 
@@ -59,4 +60,18 @@ Set these in `/config` under cockpit:
 - `repo`: the claude-cockpit checkout that `cltrack` runs from. Default `~/code/claude-cockpit`.
 - `uv`: the `uv` binary used to run `cltrack`. Default `uv`.
 
-Linear data comes from the session's Linear MCP server (`plugin:product-management:linear`), from team `YAN`. If the server is still connecting at session start, LINEAR shows `connecting to Linear…` and retries after 5, 15 and 45 seconds.
+Linear data comes from the session's Linear MCP server (`plugin:product-management:linear`), from team `YAN`. If the server is still connecting at session start, the cockpit retries after 5, 15 and 45 seconds.
+
+## Read aloud
+
+`bin/speak.py` (Python standard library only) sends the summary to an OpenAI-compatible `/v1/audio/speech` endpoint with `response_format: pcm`, reads the sample rate from the `X-Sample-Rate` header and pipes the stream into the player as it arrives, so speech starts after the first sentence. The stop button kills it, and the player dies with it.
+
+The voice is set in `/config`, in the cockpit's rows:
+
+| Option | Default | What it is |
+| --- | --- | --- |
+| TTS model | `kokoro` | a picker: `kokoro`, `kitten-nano`, `kitten-mini`, `tts` (llama-swap's alias) |
+| TTS voice | `af_heart` | a voice of that model (`/cockpit voices` lists them); empty, or a voice of another model, uses the model's default voice |
+| TTS speed | `1` | 0.25 to 4 |
+| TTS endpoint | `http://127.0.0.1:8080/v1/audio/speech` | any OpenAI-compatible speech endpoint that streams pcm (llama-swap's local-tts models do) |
+| Audio player | `pw-play --raw --format s16 --rate {rate} --channels 1 -` | `{rate}` becomes the endpoint's sample rate |

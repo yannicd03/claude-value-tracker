@@ -1,21 +1,16 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 
-import type { CockpitMode, Counters, LastTags, LinearIssue, LinearSummary, LintFinding, ProgressLint, Status, TaskEntry, Tracker } from '../types'
+import type { Brief, CockpitMode, Counters, LastTags, LinearIssue, LinearSummary, LintFinding, ProgressLint, Status, TaskEntry, Tracker } from '../types'
 import { NO_COUNTERS, actionPrompt, agentEvent, bumpCounters, gitEvents } from './counters'
 import {
-  ALL_MILESTONES,
   LINEAR_SERVER,
   LINEAR_TEAM,
   addMentions,
   attachMilestones,
-  currentMilestone,
-  issuesInView,
-  milestoneViews,
   parseMilestones,
   sortMilestones,
   basename,
-  issueMark,
   issuePrompt,
   matchProject,
   mcpError,
@@ -25,7 +20,6 @@ import {
   parseBlocks,
   parseIssues,
   parseProjects,
-  priorityFlag,
   short as cut,
   splitIssues,
   statusWord,
@@ -53,6 +47,8 @@ import {
   splitAnswered,
 } from './questions'
 import { type TagKind, parseTags, replyText, segmentTags, tagKey } from './tags'
+import { GIT_FILES, LAST_COMMIT_FORMAT, NOT_A_REPO, changeSummary, fileMark, parseGit, syncText } from './git'
+import { DEFAULT_VOICE, type Voice, extractBrief, speakArgv, speakable, voiceFromOptions, voicesUrl } from './speak'
 import { displayWidth, fit } from './text'
 import { GIST_AS_TYPED, GIST_SYSTEM, READY, afterTurn, describeCall, gistPrompt, parseGist, short, waitsOnUser } from './status'
 import { expandHome, nextView, shownHistories, shownWindows, viewFromArgs } from './usage'
@@ -114,6 +110,23 @@ const TAGS_SECTION = {
   ].join('\n'),
 } as const
 
+/**
+ * The system prompt section that asks for a spoken summary of each final answer: the pane's SUMMARY,
+ * read aloud on request. Fixed text, like TAGS_SECTION, so the prompt cache holds.
+ */
+const BRIEF_SECTION = {
+  id: 'cockpit:brief',
+  scope: 'session',
+  text: [
+    '# Spoken summary of final answers',
+    "The user's interface shows a short summary of each final answer in a sidebar and can read it aloud with text-to-speech.",
+    '- End every final answer of a turn (your last message before the user takes over, not progress notes between tool calls) with a management summary wrapped in <brief>…</brief>, on its own lines at the very end.',
+    '- One to three short sentences, about 60 words at most: what was done or found, the outcome, and what the user needs to decide or do next, if anything.',
+    '- Write it to be heard: plain spoken prose with no markdown, code, file paths, URLs, commands, lists or other tags inside it; say numbers and symbols the way a person would say them aloud.',
+    '- The interface hides the tag from the transcript, so the answer itself must still say everything; never mention the summary.',
+  ].join('\n'),
+} as const
+
 const tasks = atom({ plugin: 'cockpit', key: 'tasks' } as const, [])
 const isHelpOpen = atom({ plugin: 'cockpit', key: 'isHelpOpen' } as const, false)
 const counters = atom({ plugin: 'cockpit', key: 'counters' } as const, NO_COUNTERS)
@@ -133,10 +146,13 @@ const linearConnecting = atom({ plugin: 'cockpit', key: 'linearConnecting' } as 
 const workingIds = atom({ plugin: 'cockpit', key: 'workingIds' } as const, [])
 const questions = atom({ plugin: 'cockpit', key: 'questions' } as const, [])
 const isCheckingQuestions = atom({ plugin: 'cockpit', key: 'isCheckingQuestions' } as const, false)
-const linearView = atom({ plugin: 'cockpit', key: 'linearView' } as const, null)
 const progressLint = atom({ plugin: 'cockpit', key: 'progressLint' } as const, null)
 const lastTags = atom({ plugin: 'cockpit', key: 'lastTags' } as const, { replies: [], copies: [] })
 const usedTags = atom({ plugin: 'cockpit', key: 'usedTags' } as const, [])
+const brief = atom({ plugin: 'cockpit', key: 'brief' } as const, null)
+const isSpeaking = atom({ plugin: 'cockpit', key: 'isSpeaking' } as const, false)
+const autoRead = atom({ plugin: 'cockpit', key: 'autoRead' } as const, false)
+const git = atom({ plugin: 'cockpit', key: 'git' } as const, null)
 
 /** The how-to the `?` button opens: command, then what it does. */
 const HELP: Array<[string, string]> = [
@@ -148,9 +164,9 @@ const HELP: Array<[string, string]> = [
   ['WORKING ON', 'Linear issues in progress, and ones named in this session'],
   ['NEEDS YOU', 'Linear issues only you can do (label manual: click = "I did it, verify") or that block others or are urgent (click = work on it)'],
   ['OPEN QUESTIONS', 'what Claude asked you and you have not answered yet (Haiku keeps track); click one to quote it in the prompt, [x] drops it'],
-  ['LINEAR', "this project's next open issues, started first, then by priority; click one to work on it, ⟲ re-reads Linear"],
-  ['‹ ›  ⟲ under LINEAR', 'step through the project\'s milestones (then No milestone, All) · back to the current one'],
-  ['/cockpit linear <project>', 'pin the Linear project (name or P-YAN-id); no name unpins and matches the folder name again'],
+  ['SUMMARY', "the last answer's spoken summary: ▶ read aloud, ■ stop, auto ●/○ reads each new one as its turn ends. Voice: /config (cockpit · TTS model, TTS voice, TTS speed); /cockpit voices lists the model's voices"],
+  ['GIT', 'branch, ahead ↑/behind ↓ its upstream, changed files (git status -s marks), stashes and the last commit; re-read after each edit, git command and turn, ⟲ now'],
+  ['/cockpit linear <project>', 'pin the Linear project behind WORKING ON and NEEDS YOU (name or P-YAN-id); no name unpins and matches the folder name again'],
   ['progress', 'shown while a long job runs: Claude sets it up, it follows the log; x hides one. Checked at every turn\'s end: the line under the reply says ✓ or what is stale, ⚠ n in the header'],
   ['<reply> <copy> in replies', 'click ↩ under a reply to add a suggested answer to the prompt, ⧉ to copy; a ✓ marks what you used. The REPLIES and COPY sections do the same'],
   ['/sidebar', 'the old name of /cockpit, same subcommands'],
@@ -516,12 +532,6 @@ async function fetchLinear($: Engine): Promise<LinearSummary> {
   return { project, issues, milestones, hasMore, fetchedAt }
 }
 
-/** Shows a milestone view in LINEAR (null follows the current one), kept for this project. */
-async function setLinearView($: Engine, view: string | null) {
-  await update($, linearView, () => view)
-  if (view === null) await $.store.delete(`linearview:${cwd}`)
-  else await $.store.set(`linearview:${cwd}`, view)
-}
 
 /** When Linear was last asked, ok or not: the turn-end refresh waits LINEAR_STALE_MS after either. */
 let linearTriedAt = 0
@@ -707,6 +717,103 @@ async function registerAlias($: Engine) {
 }
 
 /** `/cockpit` and its old name `/sidebar`: open the pane, switch its view, or pin the Linear project. */
+// ---- SUMMARY: the spoken brief ----
+
+/** The TTS endpoint, model, voice and player: the mod's options, read in `register`. */
+let voice: Voice = DEFAULT_VOICE
+/** This plugin's folder, where `bin/speak.py` lives (CLAUDE_PLUGIN_ROOT). */
+let pluginRoot = ''
+/** The client reading a summary now; its pid once its first line said it. */
+let speaker: { stream: AsyncGenerator<unknown, unknown>; pid: number | null } | null = null
+
+async function stopSpeaking($: Engine) {
+  const s = speaker
+  speaker = null
+  if (s?.pid) await $.process.run(['kill', String(s.pid)], { timeoutMs: 5000 }).catch(() => undefined)
+  if (s) void s.stream.return(undefined).catch(() => undefined)
+  await update($, isSpeaking, () => false)
+}
+
+/** Reads `text` aloud: stops what is playing, then streams it through `bin/speak.py` into the player. */
+async function speak($: Engine, text: string) {
+  const said = speakable(text)
+  if (!said) return
+  await stopSpeaking($)
+  if (!pluginRoot) {
+    $.ui.toast('Read aloud: the cockpit cannot find its folder (CLAUDE_PLUGIN_ROOT)')
+    return
+  }
+  const stream = $.process.spawn({ argv: speakArgv(`${pluginRoot}/bin/speak.py`, voice), input: said })
+  const me: { stream: AsyncGenerator<unknown, unknown>; pid: number | null } = { stream, pid: null }
+  speaker = me
+  await update($, isSpeaking, () => true)
+  let errors = ''
+  try {
+    for await (const piece of stream) {
+      if (piece.stream === 'stdout' && me.pid === null) me.pid = Number.parseInt(piece.text, 10) || null
+      else if (piece.stream === 'stderr') errors += piece.text
+    }
+    const ended = await stream.result.catch(() => null)
+    const last = errors.trim().split('\n').pop() ?? ''
+    if (speaker === me && last && (ended?.code ?? 0) !== 0) $.ui.toast(`Read aloud: ${short(last, 140)}`)
+    else if (speaker === me && last.includes('default voice')) $.ui.toast(`Read aloud: ${short(last, 140)}`)
+  } catch (err) {
+    if (speaker === me) $.ui.toast(`Read aloud failed: ${short(String(err), 140)}`)
+  } finally {
+    if (speaker === me) {
+      speaker = null
+      await update($, isSpeaking, () => false)
+    }
+  }
+}
+
+async function setAutoRead($: Engine, on: boolean) {
+  await update($, autoRead, () => on)
+  await $.store.set('autoRead', on)
+  $.ui.toast(on ? 'Auto read on: each new summary is read aloud as its turn ends' : 'Auto read off')
+}
+
+/** `/cockpit voices`: the configured model's voices, from the endpoint next to the speech one. */
+async function listVoices($: Engine): Promise<string> {
+  const now = `TTS: model ${voice.model}, voice ${voice.voice || "(the model's default)"}, speed ${voice.speed}.`
+  try {
+    const res = await $.http.fetch(voicesUrl(voice))
+    if (!res.ok) return `${now} The voices endpoint answered ${res.status}: ${short(res.text, 200)}`
+    const body = JSON.parse(res.text) as { voices?: string[]; default?: string }
+    const list = (body.voices ?? []).join(', ')
+
+    return `${now}\nVoices of ${voice.model}${body.default ? ` (default ${body.default})` : ''}: ${list}\nChange model and voice in /config (cockpit: TTS model, TTS voice).`
+  } catch (err) {
+    return `${now} The voices could not be read: ${short(String(err), 200)}`
+  }
+}
+
+// ---- GIT ----
+
+/** Edits and git commands come in bursts: one read after they settle. */
+const GIT_DEBOUNCE_MS = 1500
+let gitTimer: { cancel: () => void } | null = null
+
+async function refreshGit($: Engine) {
+  if (!cwd) return
+  try {
+    const [st, log] = await Promise.all([
+      // --no-optional-locks: a read must never hold the index lock a git command of Claude's wants
+      $.process.run(['git', '--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--show-stash'], { cwd, timeoutMs: 10_000 }),
+      $.process.run(['git', '--no-optional-locks', 'log', '-1', LAST_COMMIT_FORMAT], { cwd, timeoutMs: 10_000 }),
+    ])
+    const at = await $.clock.now()
+    await update($, git, () => (st.exitCode === 0 ? parseGit(st.stdout, log.exitCode === 0 ? log.stdout : '', at) : NOT_A_REPO(at)))
+  } catch {
+    // git missing or slow: the next refresh tries again
+  }
+}
+
+function scheduleGitRefresh($: Engine) {
+  gitTimer?.cancel()
+  gitTimer = $.clock.after(GIT_DEBOUNCE_MS, () => void refreshGit($).catch(() => undefined))
+}
+
 async function runCommand($: Engine, runner: Runner, args: string) {
   const [sub = '', ...rest] = args.trim().split(/\s+/)
   if (sub === 'usage' || sub === 'tasks') {
@@ -715,6 +822,7 @@ async function runCommand($: Engine, runner: Runner, args: string) {
 
     return { text: `Cockpit: ${sub} view.` }
   }
+  if (sub === 'voices' || sub === 'voice') return { text: await listVoices($) }
   if (sub === 'linear') {
     const name = rest.join(' ').trim()
     if (name) await $.store.set(`linear:${cwd}`, name)
@@ -749,6 +857,7 @@ const TONE: Record<string, number> = {
 export const register: Register = (on, options) => {
   const runner: Runner = { uv: String(options.uv ?? 'uv'), repo: String(options.repo ?? '~/code/claude-cockpit') }
   const repoOption = runner.repo
+  voice = voiceFromOptions(options)
 
   on('session.start', async ($, e, next) => {
     // The project root, not the shell's directory: a `cd` in Bash, and the hot
@@ -759,10 +868,17 @@ export const register: Register = (on, options) => {
       cwd = e.cwd
     }
     home = (await $.env.get('HOME')) ?? ''
+    try {
+      pluginRoot = (await $.process.hookEnv()).CLAUDE_PLUGIN_ROOT ?? ''
+    } catch {
+      pluginRoot = ''
+    }
+    if ((await $.store.get('autoRead')) === true) await update($, autoRead, () => true)
+    void refreshGit($).catch(() => undefined)
     await $.command.register({
       name: 'cockpit',
-      description: 'Open the cockpit; `usage` or `tasks` switches its view, `linear <project>` pins the Linear project, `linear` unpins',
-      argumentHint: '[usage|tasks|linear <project>]',
+      description: 'Open the cockpit; `usage` or `tasks` switches its view, `voices` lists the TTS voices, `linear <project>` pins the Linear project, `linear` unpins',
+      argumentHint: '[usage|tasks|voices|linear <project>]',
     })
     // /sidebar, the old name, once every plugin's start has run and only if no other plugin (the old sidebar mod) has it.
     try {
@@ -779,8 +895,6 @@ export const register: Register = (on, options) => {
     if (savedCounters && typeof savedCounters === 'object') {
       await update($, counters, () => ({ ...NO_COUNTERS, ...(savedCounters as Partial<Counters>) }))
     }
-    const savedView = await $.store.get(`linearview:${cwd}`)
-    if (typeof savedView === 'string') await update($, linearView, () => savedView)
     const savedMode = await $.store.get('mode')
     if (savedMode === 'usage' || savedMode === 'tasks') await update($, mode, () => savedMode)
     const cached = await $.store.get(`linearcache:${cwd}`)
@@ -855,19 +969,23 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // Asks for <copy>/<reply> tags where something draws them to click; a fixed section, so the prompt cache holds.
+  // Asks for <copy>/<reply> tags and the <brief> where something draws them; fixed sections, so the prompt cache holds.
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
     if (e.traits.includes('bare') || e.traits.includes('print') || e.surfaces.length === 0) return composed
-    if (composed.sections.some(section => section.id === TAGS_SECTION.id)) return composed
+    const missing = [TAGS_SECTION, BRIEF_SECTION].filter(added => !composed.sections.some(section => section.id === added.id))
+    if (missing.length === 0) return composed
 
-    return { sections: [...composed.sections, TAGS_SECTION] }
+    return { sections: [...composed.sections, ...missing] }
   }).catch(($, e, next) => next(e))
 
   // A reply's tags become buttons: ↩ to the prompt, ⧉ to the clipboard, ✓ once pressed.
   // Buttons, not links: a terminal without hyperlinks (tmux, herdr) keeps a link's click for itself.
-  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
-    if (e.props.isSummary) return next(e)
+  on('ui.render', { component: 'AssistantMessage' }, async ($, received, next) => {
+    if (received.props.isSummary) return next(received)
+    // The <brief> lives in the pane's SUMMARY, not in the transcript.
+    const shown = extractBrief(received.props.text).text
+    const e = shown === received.props.text ? received : { ...received, props: { ...received.props, text: shown } }
     const used = new Set(await read($, usedTags))
     const segments = segmentTags(e.props.text, (kind, value) => used.has(tagKey(kind, value)))
     if (!segments.some(s => s.type === 'button')) return next(e)
@@ -937,6 +1055,7 @@ export const register: Register = (on, options) => {
       await saveCounters($, bumpCounters)
       await update($, workingIds, ids => addMentions(ids, text))
       await update($, lastTags, () => ({ replies: [], copies: [] }))
+      await update($, brief, () => null)
       typedSinceCheck.push(text)
     }
 
@@ -976,6 +1095,9 @@ export const register: Register = (on, options) => {
     if (isMain) await setStatus($, s => (s.state === 'ready' ? s : { ...s, state: 'working', step: 'thinking' }))
     if (result.deny !== undefined || result.isError === true) return result
 
+    if (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit' || (e.tool === 'Bash' && /\bgit\b/.test(arg(e, 'command') ?? ''))) {
+      scheduleGitRefresh($)
+    }
     if (e.tool === 'Bash') {
       const events = gitEvents(arg(e, 'command') ?? '')
       if (events.length > 0) await saveCounters($, c => ({ ...c, ...Object.fromEntries(events.map(k => [k, 0])) }))
@@ -1061,8 +1183,17 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) return result
     await setStatus($, s => afterTurn(s, e.reason, e.isAborted))
 
+    // SUMMARY: the reply's <brief>, read aloud at once when auto read is on.
+    const briefed = extractBrief(e.answer)
+    if (briefed.brief) {
+      const said: Brief = { text: briefed.brief, turnId: e.turnId }
+      await update($, brief, () => said)
+      if (!e.isAborted && (await read($, autoRead))) void speak($, said.text).catch(() => undefined)
+    }
+    void refreshGit($).catch(() => undefined)
+
     // The reply's <reply>/<copy> values, for REPLIES and COPY.
-    const tagged = parseTags(e.answer)
+    const tagged = parseTags(briefed.text)
     await update($, lastTags, () => ({
       replies: tagged.links.filter(l => l.kind === 'reply').map(l => l.value),
       copies: tagged.links.filter(l => l.kind === 'copy').map(l => l.value),
@@ -1392,84 +1523,71 @@ export const register: Register = (on, options) => {
     const { working, needs, next } = splitIssues(summary?.issues ?? [], mentioned)
     const more = (n: number, shownRows: number) => (n > shownRows ? [line(`+${n - shownRows} more`, { dimColor: true })] : [])
 
-    // LINEAR: the project's next issues, after WORKING ON and NEEDS YOU took theirs
-    const project = summary?.project
-    const allIssues = summary?.issues ?? []
-    const total = allIssues.length
-    const milestones = summary?.milestones ?? []
-    const views = milestoneViews(milestones, allIssues)
-    const chosenView = await read($, linearView)
-    const currentView = currentMilestone(milestones, allIssues)
-    const shownView = views.some(v => v.key === chosenView) && chosenView !== null ? chosenView : currentView
-    const shownAt = Math.max(0, views.findIndex(v => v.key === shownView))
-    const inView = views.length > 0 ? issuesInView(allIssues, shownView, milestones) : allIssues
-    const nextShown = views.length > 0 ? issuesInView(next, shownView, milestones) : next
-    const isFiltered = views.length > 0 && shownView !== ALL_MILESTONES
-    const openCount = `${inView.length}${summary?.hasMore && !isFiltered ? '+' : ''} open${isFiltered ? ` · ${total}${summary?.hasMore ? '+' : ''} in project` : ''}`
-    const linearHeader = `LINEAR${project ? ` · ${project.name} · ${openCount}` : ''}${linearRefreshing ? ' · refreshing…' : ''}`
-    let linearRows = [line(linearRefreshing ? 'reading Linear…' : 'not read yet · ⟲ reads it', { dimColor: true })]
-    if (linearConnectingNow && !project) {
-      linearRows = [line('connecting to Linear…', { dimColor: true })]
-    } else if (linearFailure && !project) {
-      linearRows = [
-        <Text wrap="wrap" dimColor>
-          {linearFailure}
-        </Text>,
-      ]
-    } else if (summary && !project) {
-      linearRows = [
-        <Text wrap="wrap" dimColor>
-          {`no Linear project for ${basename(cwd)} · /cockpit linear <project>`}
-        </Text>,
-      ]
-    } else if (summary && project) {
-      const view = views[shownAt]
-      const milestoneRow = view ? (
+    // SUMMARY: the last answer's spoken brief, with read/stop and the auto read switch
+    const said = await read($, brief)
+    const speakingNow = await read($, isSpeaking)
+    const autoNow = await read($, autoRead)
+    const summaryBlock = (
+      <Box flexDirection="column">
         <Box flexDirection="row" columnGap={1}>
           <Box flexGrow={1} flexShrink={1}>
-            <Text wrap="truncate-end" bold color={view.key === currentView ? 'claude' : undefined}>
-              {view.name}
+            {header('SUMMARY')}
+          </Box>
+          {speakingNow ? (
+            <Button key="brief-stop" plain onPress={() => void stopSpeaking($)}>
+              <Text color="warning">■ stop</Text>
+            </Button>
+          ) : (
+            <Button key="brief-read" plain onPress={() => (said ? void speak($, said.text) : $.ui.toast('No summary yet: the next answer ends with one'))}>
+              <Text color={said ? 'claude' : 'inactive'}>▶ read</Text>
+            </Button>
+          )}
+          <Box marginRight={1}>
+            <Button key="brief-auto" plain onPress={() => void setAutoRead($, !autoNow)}>
+              <Text color={autoNow ? 'success' : 'inactive'}>{autoNow ? 'auto ●' : 'auto ○'}</Text>
+            </Button>
+          </Box>
+        </Box>
+        {said ? (
+          <Text wrap="wrap">{said.text}</Text>
+        ) : (
+          line('none yet: the next answer ends with one', { dimColor: true })
+        )}
+      </Box>
+    )
+
+    // GIT: branch and upstream, what changed, the last commit
+    const repo = await read($, git)
+    let gitRows = [line('reading git…', { dimColor: true })]
+    if (repo && !repo.isRepo) {
+      gitRows = [line('not a git repository', { dimColor: true })]
+    } else if (repo) {
+      const sync = syncText(repo)
+      gitRows = [
+        <Box flexDirection="row" columnGap={1}>
+          <Box flexShrink={1}>
+            <Text wrap="truncate-end" color="claude">
+              {repo.branch}
             </Text>
           </Box>
-          {view.progress !== null && <Text dimColor>{`${Math.round(view.progress)}%`}</Text>}
-          {shownAt > 0 && <Button key="ms-prev" label="‹" plain onPress={() => setLinearView($, views[shownAt - 1]?.key ?? null)} />}
-          {shownAt < views.length - 1 && <Button key="ms-next" label="›" plain onPress={() => setLinearView($, views[shownAt + 1]?.key ?? null)} />}
-          {view.key !== currentView && <Button key="ms-now" label="⟲" plain dimColor onPress={() => setLinearView($, null)} />}
-        </Box>
-      ) : null
-      linearRows = nextShown.slice(0, LINEAR_ROWS).map(issue => {
-        const { mark, isStarted } = issueMark(issue)
-        const flag = priorityFlag(issue.priority)
-        // mark (ambiguous width: 2) + space, id + space, title, then space + flag
-        const room = rowCols - 3 - displayWidth(issue.id) - 1 - (flag ? flag.length + 1 : 0)
-        return (
-          <Box flexDirection="row">
-            <Box flexShrink={0} width={2}>
-              <Text color={isStarted ? 'claude' : undefined} dimColor={!isStarted}>
-                {mark}
-              </Text>
-            </Box>
-            <Box flexShrink={0}>
-              <Button key={`issue-${issue.id}`} plain onPress={() => sendIssue($, issue)}>
-                <Text dimColor>{issue.id}</Text> <Text>{fit(issue.title, room)}</Text>
-              </Button>
-            </Box>
-            <Box flexGrow={1} />
-            {flag && (
-              <Box flexShrink={0} marginLeft={1}>
-                <Text bold color={issue.priority === 1 ? 'error' : 'warning'}>
-                  {flag}
-                </Text>
-              </Box>
-            )}
+          <Box flexShrink={0}>
+            <Text color={repo.behind > 0 ? 'warning' : repo.ahead > 0 ? 'claude' : undefined} dimColor={repo.ahead === 0 && repo.behind === 0}>
+              {sync}
+            </Text>
           </Box>
-        )
-      })
-      linearRows.push(...more(nextShown.length, LINEAR_ROWS))
-      if (total === 0) linearRows.push(line('no open issues', { dimColor: true }))
-      else if (isFiltered && inView.length === 0) linearRows.push(line('no open issues here', { dimColor: true }))
-      if (milestoneRow) linearRows.unshift(milestoneRow)
-      if (linearFailure) linearRows.push(line(linearFailure, { dimColor: true }))
+        </Box>,
+        line(changeSummary(repo), { color: repo.conflicted > 0 ? 'error' : undefined, dimColor: repo.files.length === 0 && repo.stash === 0 }),
+        ...repo.files.slice(0, GIT_FILES).map(f => (
+          <Text wrap="truncate-start">
+            <Text color={f.x === 'U' ? 'error' : f.x === '?' ? undefined : f.x !== '.' ? 'success' : 'warning'} dimColor={f.x === '?'}>
+              {fileMark(f)}
+            </Text>{' '}
+            {f.path}
+          </Text>
+        )),
+        ...more(repo.files.length, GIT_FILES),
+        ...(repo.last ? [line(`last: ${repo.last.hash} ${repo.last.subject} · ${repo.last.age}`, { dimColor: true })] : []),
+      ]
     }
 
     // Tasks: open ones first, a few finished ones after
@@ -1484,6 +1602,8 @@ export const register: Register = (on, options) => {
 
     return (
       <Box flexDirection="column" gap={1}>
+        {summaryBlock}
+
         {nowBlock}
 
         {working.length > 0 && (
@@ -1592,10 +1712,10 @@ export const register: Register = (on, options) => {
           <Box flexDirection="row" columnGap={1}>
             <Box flexGrow={1} flexShrink={1}>
               <Text wrap="truncate-end" bold color="claude">
-                {linearHeader}
+                GIT
               </Text>
             </Box>
-            <Button key="linear-refresh" label="⟲" plain dimColor onPress={() => refreshLinear($)} />
+            <Button key="git-refresh" label="⟲" plain dimColor onPress={() => void refreshGit($)} />
             <Box marginRight={1}>
               <Button key="help" label={helpOpen ? '(×)' : '(?)'} plain dimColor onPress={() => update($, isHelpOpen, open => !open)} />
             </Box>
@@ -1613,7 +1733,7 @@ export const register: Register = (on, options) => {
               ))}
             </Box>
           )}
-          {linearRows}
+          {gitRows}
         </Box>
 
         {taskRows.length > 0 && (

@@ -455,14 +455,13 @@ async function waitFor(ui: { find: (q: never) => Promise<unknown>; press: (q: ne
   }
 }
 
-test('the Linear sections list the next issues, what needs you, and what is being worked on', async ($, on) => {
+test('the Linear sections list what needs you and what is being worked on; no LINEAR list', async ($, on) => {
   const { calls, box, store } = linearSession(on)
   await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
   await $.turn.start({ text: 'Have a look at YAN-3 first', turnId: 't1' })
 
   const ui = await $.ui.mount({ plugin: 'cockpit', surface: 'terminal', component: 'Pane', requestId: 'cockpit', props: PANE_PROPS })
-  await waitFor(ui, /LINEAR · Claude Value Tracker · 6 open/)
-  expect(await ui.find({ text: 'LINEAR · Claude Value Tracker · 6 open' })).toBeDefined()
+  await waitFor(ui, /NEEDS YOU 3/)
   expect(calls[0]).toEqual({
     server: 'plugin:product-management:linear',
     tool: 'list_projects',
@@ -483,15 +482,13 @@ test('the Linear sections list the next issues, what needs you, and what is bein
   expect(await ui.find({ key: 'needs-YAN-2' })).toBeDefined()
   expect(await ui.find({ key: 'needs-YAN-4' })).toBeDefined()
   expect(await ui.find({ key: 'needs-YAN-7' })).toBeDefined()
-  // LINEAR next: only what is left, nothing twice
-  expect(await ui.find({ key: 'issue-YAN-5' })).toBeDefined()
-  for (const id of ['YAN-1', 'YAN-2', 'YAN-3', 'YAN-4', 'YAN-6', 'YAN-7']) expect(await ui.find({ key: `issue-${id}` })).toBe(undefined)
+  // the LINEAR list of next issues is gone: no issue row, and nothing twice
+  for (const id of ['YAN-1', 'YAN-2', 'YAN-3', 'YAN-4', 'YAN-5', 'YAN-6', 'YAN-7']) expect(await ui.find({ key: `issue-${id}` })).toBe(undefined)
   expect(await ui.find({ key: 'needs-YAN-1' })).toBe(undefined)
+  expect(await ui.find({ text: /^LINEAR/ })).toBe(undefined)
 
-  await ui.press({ key: 'issue-YAN-5' })
-  expect(box.text).toBe('Work on YAN-5: Write the docs')
   await ui.press({ key: 'needs-YAN-2' })
-  expect(box.text).toBe('Work on YAN-5: Write the docs\n\nI did YAN-2 (Rotate the API key): verify it and mark it Done in Linear')
+  expect(box.text).toBe('I did YAN-2 (Rotate the API key): verify it and mark it Done in Linear')
   box.text = ''
   await ui.press({ key: 'needs-YAN-4' })
   expect(box.text).toBe('Work on YAN-4: Fix the parser')
@@ -499,46 +496,6 @@ test('the Linear sections list the next issues, what needs you, and what is bein
 
   // The summary is cached for the next session's first drawing.
   expect((store.get(`linearcache:${CWD}`) as { project: { id: string } }).project.id).toBe('P-YAN-33')
-})
-
-test('the LINEAR section says when no project matches, no issue is open, or Linear failed', async ($, on) => {
-  const { calls, store } = linearSession(on, [{ id: 'YAN-6', title: 'Old', status: 'Done', statusType: 'completed' }])
-  await $.session.start({ cwd: '/home/u/code/dotfiles', surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ plugin: 'cockpit', surface: 'terminal', component: 'Pane', requestId: 'cockpit', props: PANE_PROPS })
-  await waitFor(ui, /no Linear project for dotfiles/)
-  expect(await ui.find({ text: 'no Linear project for dotfiles · /cockpit linear <project>' })).toBeDefined()
-
-  const pinned = await $.command.run({ command: 'cockpit', args: 'linear P-YAN-12' } as never)
-  expect(pinned.text).toBe('Cockpit Linear project: ORCA (P-YAN-12), 0 open issues.')
-  expect(store.get('linear:/home/u/code/dotfiles')).toBe('P-YAN-12')
-  expect(calls.filter(c => c.tool === 'list_issues').at(-1)?.args.project).toBe('P-YAN-12')
-  await ui.press({ key: 'help' })
-  await ui.press({ key: 'help' })
-  expect(await ui.find({ text: 'LINEAR · ORCA · 0 open' })).toBeDefined()
-  expect(await ui.find({ text: 'no open issues' })).toBeDefined()
-
-  const unpinned = await $.command.run({ command: 'cockpit', args: 'linear' } as never)
-  expect(unpinned.text).toBe('No Linear project in team YAN matches dotfiles.')
-  expect(store.has('linear:/home/u/code/dotfiles')).toBe(false)
-  await ui.unmount()
-})
-
-test('a Linear failure shows its short error in the section', async ($, on) => {
-  mock.store(on)
-  mock.env(on, { HOME: '/home/u' })
-  mock.clock(on)
-  on('ui.open', () => ({ value: undefined }) as never)
-  on('command.register', () => ({ value: undefined }) as never)
-  on('tool.register', () => ({ value: undefined }) as never)
-  quietBottoms(on)
-  on('session.start', ($, e) => ({ cwd: e.cwd }))
-  await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ plugin: 'cockpit', surface: 'terminal', component: 'Pane', requestId: 'cockpit', props: PANE_PROPS })
-  await waitFor(ui, /Linear is not connected/)
-  expect(await ui.find({ text: 'Linear is not connected' })).toBeDefined()
-  expect(await ui.find({ text: /NEEDS YOU/ })).toBe(undefined)
-  expect(await ui.find({ text: /WORKING ON/ })).toBe(undefined)
-  await ui.unmount()
 })
 
 test('the toggle switches between the usage and the tasks view, and the choice is kept', async ($, on) => {
@@ -552,7 +509,7 @@ test('the toggle switches between the usage and the tasks view, and the choice i
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ plugin: 'cockpit', surface, component: 'Pane', requestId: 'cockpit', props: PANE_PROPS })
-    await waitFor(ui, /LINEAR · Claude Value Tracker/)
+    await waitFor(ui, /NEEDS YOU/)
     // the toggle shows the view a press switches to: the chart, two rows
     expect((await ui.find({ key: 'mode-toggle' }))?.text).toBe('⡇⢀⠀⡠⠊\n⣗⣁⣑⣀⣀')
     expect(await ui.find({ key: 'refresh' })).toBe(undefined)
@@ -573,7 +530,8 @@ test('the toggle switches between the usage and the tasks view, and the choice i
     await ui.press({ key: 'mode-toggle' })
     expect(store.get('mode')).toBe('tasks')
     expect(await ui.find({ key: 'refresh' })).toBe(undefined)
-    expect(await ui.find({ text: /LINEAR · Claude Value Tracker/ })).toBeDefined()
+    expect(await ui.find({ text: /NEEDS YOU/ })).toBeDefined()
+    expect(await ui.find({ text: 'SUMMARY' })).toBeDefined()
     await ui.unmount()
   }
 
@@ -631,11 +589,13 @@ function tagSession(on: On, now = 1_000_000_000, seed: Record<string, unknown> =
 
 const TAGGED = 'Run <copy>npm test</copy> first. Ship it?\n<reply>Yes, ship it</reply> <reply>No, wait</reply>'
 
-test('the system prompt gains one fixed section asking for the tags, where something draws them', async ($, on) => {
+test('the system prompt gains fixed sections asking for the tags and the brief, where something draws them', async ($, on) => {
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude.', scope: 'shared' }] }) as never)
   const facts = { model: 'm', promptModel: 'm', tools: [], outputStyle: null }
   const shown = await $.prompt.compose({ ...facts, surfaces: ['terminal'], traits: [] })
-  expect(shown.sections.map(s => s.id)).toEqual(['intro', 'cockpit:tags'])
+  expect(shown.sections.map(s => s.id)).toEqual(['intro', 'cockpit:tags', 'cockpit:brief'])
+  expect(shown.sections[2]?.scope).toBe('session')
+  expect(shown.sections[2]?.text).toContain('<brief>')
   const section = shown.sections[1]
   expect(section?.scope).toBe('session')
   expect(section?.text).toContain('<copy>')
@@ -643,6 +603,7 @@ test('the system prompt gains one fixed section asking for the tags, where somet
   // the same text every time: the prompt cache holds
   const again = await $.prompt.compose({ ...facts, surfaces: ['terminal'], traits: [] })
   expect(again.sections[1]?.text).toBe(section?.text)
+  expect(again.sections[2]?.text).toBe(shown.sections[2]?.text)
   const headless = await $.prompt.compose({ ...facts, surfaces: [], traits: ['print'] })
   expect(headless.sections.map(s => s.id)).toEqual(['intro'])
 })
@@ -960,65 +921,6 @@ test('the current milestone is the first unfinished one with open issues; views 
   expect(issuesInView(issues, ALL_MILESTONES, milestones)).toHaveLength(4)
 })
 
-test('‹ › step LINEAR through the milestones and ⟲ goes back to the current one', async ($, on) => {
-  const issues = [
-    { id: 'YAN-11', title: 'Old setup step', priority: { value: 0 }, status: 'Backlog', statusType: 'backlog', labels: [], projectMilestone: { id: 'm0', name: 'Phase 0: Setup' } },
-    { id: 'YAN-12', title: 'Book expenses', priority: { value: 0 }, status: 'Backlog', statusType: 'backlog', labels: [], projectMilestone: { id: 'm5', name: 'Phase 5: Expenses' } },
-    { id: 'YAN-13', title: 'File the EÜR', priority: { value: 0 }, status: 'Todo', statusType: 'unstarted', labels: [], projectMilestone: 'Phase 5: Expenses' },
-    { id: 'YAN-14', title: 'Loose end', priority: { value: 0 }, status: 'Backlog', statusType: 'backlog', labels: [], projectMilestone: null },
-  ]
-  const milestones = [
-    { id: 'm5', name: 'Phase 5: Expenses', targetDate: null, progress: '40%' },
-    { id: 'm0', name: 'Phase 0: Setup', targetDate: null, progress: '100%' },
-  ]
-  const { calls, store } = linearSession(on, issues, {}, milestones)
-  await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ plugin: 'cockpit', surface: 'terminal', component: 'Pane', requestId: 'cockpit', props: PANE_PROPS })
-  await waitFor(ui, /LINEAR · Claude Value Tracker/)
-  expect(calls.find(c => c.tool === 'list_milestones')?.args).toEqual({ project: 'P-YAN-33' })
-
-  // Phase 0 is done: Phase 5 is current, its issues alone listed (by id, and by name)
-  expect(await ui.find({ text: 'LINEAR · Claude Value Tracker · 2 open · 4 in project' })).toBeDefined()
-  expect(await ui.find({ text: 'Phase 5: Expenses' })).toBeDefined()
-  expect(await ui.find({ text: '40%' })).toBeDefined()
-  expect(await ui.find({ key: 'issue-YAN-12' })).toBeDefined()
-  expect(await ui.find({ key: 'issue-YAN-13' })).toBeDefined()
-  expect(await ui.find({ key: 'issue-YAN-14' })).toBe(undefined)
-  expect(await ui.find({ key: 'ms-now' })).toBe(undefined)
-
-  await ui.press({ key: 'ms-prev' })
-  expect(await ui.find({ text: 'Phase 0: Setup' })).toBeDefined()
-  expect(await ui.find({ key: 'issue-YAN-11' })).toBeDefined()
-  expect(await ui.find({ key: 'issue-YAN-12' })).toBe(undefined)
-  expect(await ui.find({ key: 'ms-prev' })).toBe(undefined)
-  expect(store.get(`linearview:${CWD}`)).toBe('m0')
-
-  await ui.press({ key: 'ms-next' })
-  await ui.press({ key: 'ms-next' })
-  expect(await ui.find({ text: 'No milestone' })).toBeDefined()
-  expect(await ui.find({ key: 'issue-YAN-14' })).toBeDefined()
-  await ui.press({ key: 'ms-next' })
-  expect(await ui.find({ text: 'LINEAR · Claude Value Tracker · 4 open' })).toBeDefined()
-  expect(await ui.find({ key: 'ms-next' })).toBe(undefined)
-
-  await ui.press({ key: 'ms-now' })
-  expect(await ui.find({ text: 'Phase 5: Expenses' })).toBeDefined()
-  expect(store.has(`linearview:${CWD}`)).toBe(false)
-  await ui.unmount()
-})
-
-test('a project without milestones shows no switcher', async ($, on) => {
-  linearSession(on, LINEAR_ISSUES, {}, [])
-  await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ plugin: 'cockpit', surface: 'terminal', component: 'Pane', requestId: 'cockpit', props: PANE_PROPS })
-  await waitFor(ui, /LINEAR · Claude Value Tracker · 6 open/)
-  expect(await ui.find({ text: 'LINEAR · Claude Value Tracker · 6 open' })).toBeDefined()
-  for (const key of ['ms-prev', 'ms-next', 'ms-now']) expect(await ui.find({ key })).toBe(undefined)
-  await ui.unmount()
-})
-
-// ---- Open questions ----
-
 test('the questions check is asked with the open ones labelled, and its answer is validated', async () => {
   const open = [
     { id: 'a', text: 'Which name should the repo get?', askedAt: 1 },
@@ -1101,7 +1003,7 @@ test('OPEN QUESTIONS lists what the reply asked, drops what the user answered, q
 
 // ---- Live-test fixes ----
 
-test('Linear connects first, and while its server is not up yet says so and retries at 5 s, 15 s, 45 s', async ($, on) => {
+test('Linear connects first, and while its server is not up yet retries at 5 s, 15 s, 45 s', async ($, on) => {
   mock.store(on)
   mock.env(on, { HOME: '/home/u' })
   const clock = mock.clock(on, { now: 1_000_000 })
@@ -1127,18 +1029,16 @@ test('Linear connects first, and while its server is not up yet says so and retr
   })
   await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
   const ui = await $.ui.mount({ plugin: 'cockpit', surface: 'terminal', component: 'Pane', requestId: 'cockpit', props: PANE_PROPS })
-  await waitFor(ui, /connecting to Linear…/)
-  expect(await ui.find({ text: 'connecting to Linear…' })).toBeDefined()
+  await waitFor(ui, /SUMMARY/)
+  expect(await ui.find({ text: /NEEDS YOU/ })).toBe(undefined)
   expect(await ui.find({ text: /no connected MCP/ })).toBe(undefined)
   expect(connects[0]).toBe('plugin:product-management:linear')
 
   await clock.advance(5_000)
-  await waitFor(ui, /connecting to Linear…/)
-  expect(await ui.find({ text: 'connecting to Linear…' })).toBeDefined()
+  expect(await ui.find({ text: /NEEDS YOU/ })).toBe(undefined)
   await clock.advance(15_000)
-  await waitFor(ui, /LINEAR · Claude Value Tracker · 6 open/)
-  expect(await ui.find({ text: 'LINEAR · Claude Value Tracker · 6 open' })).toBeDefined()
-  expect(await ui.find({ text: 'connecting to Linear…' })).toBe(undefined)
+  await waitFor(ui, /NEEDS YOU \d/)
+  expect(await ui.find({ text: /NEEDS YOU \d/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -1154,7 +1054,7 @@ test('widths: wide glyphs count two, a cut text ends in …, whitespace folds to
   ])
 })
 
-test('issue, question, reply and copy rows stay one line at the docked width: titles cut, ids and status whole', async ($, on) => {
+test('needs-you, question, reply and copy rows stay one line at the docked width: titles cut, ids and status whole', async ($, on) => {
   const long = 'A very long issue title that would wrap onto a second line in the docked cockpit pane for sure'
   const issues = [
     { id: 'YAN-1222', title: long, priority: { value: 2 }, status: 'In Progress', statusType: 'started', labels: [] },
@@ -1170,10 +1070,10 @@ test('issue, question, reply and copy rows stay one line at the docked width: ti
   const cols = 56
   const ui = await $.ui.mount({ plugin: 'cockpit', surface: 'terminal', component: 'Pane', requestId: 'cockpit', props: { ...PANE_PROPS, bodyColumns: cols } })
   await waitFor(ui, /OPEN QUESTIONS 1/)
-  await waitFor(ui, /LINEAR · Claude Value Tracker/)
+  await waitFor(ui, /NEEDS YOU/)
   const row = (cols - 1)
   // each Button's text, with what stands beside it in the row: a mark (2) and space, a `!` flag and space, a glyph (2) and space
-  for (const [key, beside] of [['needs-YAN-1223', 0], ['needs-YAN-1224', 0], ['issue-YAN-1225', 3 + 2], ['reply-0', 3], ['copy-0', 3]] as const) {
+  for (const [key, beside] of [['needs-YAN-1223', 0], ['needs-YAN-1224', 0], ['reply-0', 3], ['copy-0', 3]] as const) {
     const found = await ui.find({ key })
     expect(found).toBeDefined()
     expect(found?.text.endsWith('…')).toBe(true)

@@ -47,6 +47,33 @@ export type Tracker = Reading & {
   endedAt?: number
 }
 
+/** One changed file as `git status --porcelain=v2` gives it: X = index, Y = worktree (`.` unchanged, `?` untracked, `U` conflict). */
+export type GitFile = { path: string; x: string; y: string }
+
+/** The GIT section: the project's branch, its upstream, what changed and the last commit. */
+export type GitInfo = {
+  /** False when the project folder is not in a git repository (the section says so). */
+  isRepo: boolean
+  /** The branch, or `detached at <hash>`. */
+  branch: string
+  upstream: string | null
+  ahead: number
+  behind: number
+  staged: number
+  modified: number
+  untracked: number
+  conflicted: number
+  stash: number
+  /** Changed files, conflicts first, then staged, modified, untracked. */
+  files: GitFile[]
+  last: { hash: string; subject: string; age: string } | null
+  /** When it was read, epoch ms. */
+  at: number
+}
+
+/** The last final answer's spoken summary (`<brief>`), shown at the top of the pane. */
+export type Brief = { text: string; turnId: string }
+
 /** The live NOW row: green ready, orange working, red blocked on the user or an error. */
 export type Status = {
   state: 'ready' | 'working' | 'blocked'
@@ -235,7 +262,7 @@ declare module 'claude-code' {
   interface PluginState {
     cockpit: {
       tasks: TaskEntry[]
-      /** The how-to box under the LINEAR header is open. */
+      /** The how-to box under the GIT header is open. */
       isHelpOpen: boolean
       counters: Counters
       /** Progress trackers of long-running jobs; the section shows only while any exist. */
@@ -266,12 +293,18 @@ declare module 'claude-code' {
       usedTags: string[]
       /** The last turn-end lint of PROGRESS, null before the first. */
       progressLint: ProgressLint | null
-      /** The LINEAR section's milestone view (a milestone id, `none`, `all`); null follows the current one. */
-      linearView: string | null
       /** Questions Claude asked that wait for the user, newest first; this session only. */
       questions: OpenQuestion[]
       /** Haiku is checking the last reply for answered and new questions. */
       isCheckingQuestions: boolean
+      /** The last final answer's `<brief>`; null before the first and once the person types the next request. */
+      brief: Brief | null
+      /** A summary is being read aloud: the read button shows stop. */
+      isSpeaking: boolean
+      /** Read each new summary aloud as its turn ends; kept in the store under `autoRead`. */
+      autoRead: boolean
+      /** The GIT section, null until first read. */
+      git: GitInfo | null
     }
   }
 }
